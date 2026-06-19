@@ -448,6 +448,54 @@ def has_union(alg):
     walk(alg, visitor)
     return found[0]
 
+def _branch_content(node):
+    """Collect (triples, raw_filter_exprs) from one branch node."""
+    triples      = []
+    filter_exprs = []
+    seen_ids     = set()
+
+    def bgp_v(n):
+        if n.name == "BGP":
+            triples.extend(n.get("triples", []))
+
+    def filter_v(n):
+        if n.name == "Filter":
+            expr = n.get("expr")
+            if expr is not None and id(expr) not in seen_ids:
+                if "__agg_" not in str(expr):
+                    seen_ids.add(id(expr))
+                    filter_exprs.append(expr)
+
+    walk(node, bgp_v)
+    walk(node, filter_v)
+    return triples, filter_exprs
+
+
+def _flatten_union_branches(node, out):
+    """Recursively collect leaf branches; do not recurse into nested Unions."""
+    if isinstance(node, CompValue) and node.name == "Union":
+        p1 = node.get("p1")
+        p2 = node.get("p2")
+        if p1: _flatten_union_branches(p1, out)
+        if p2: _flatten_union_branches(p2, out)
+    elif node is not None:
+        out.append(_branch_content(node))
+
+
+def _extract_top_union_branches(alg):
+    """Find the top-level UNION and flatten its leaf branches."""
+    branches  = []
+    found_top = [False]
+
+    def top_visitor(node):
+        if node.name == "Union" and not found_top[0]:
+            found_top[0] = True
+            _flatten_union_branches(node, branches)
+
+    walk(alg, top_visitor)
+    return branches
+
+
 def collect_union_branches(alg):
     """
     Return a flat list of (triples, filter_exprs) for each leaf branch of the
@@ -459,48 +507,7 @@ def collect_union_branches(alg):
         list of (branch_triples: list, branch_filter_exprs: list)
         one entry per leaf branch, in left-to-right textual order.
     """
-    def _branch_content(node):
-        """Collect (triples, raw_filter_exprs) from one branch node."""
-        triples      = []
-        filter_exprs = []
-        seen_ids     = set()
-
-        def bgp_v(n):
-            if n.name == "BGP":
-                triples.extend(n.get("triples", []))
-
-        def filter_v(n):
-            if n.name == "Filter":
-                expr = n.get("expr")
-                if expr is not None and id(expr) not in seen_ids:
-                    if "__agg_" not in str(expr):
-                        seen_ids.add(id(expr))
-                        filter_exprs.append(expr)
-
-        walk(node, bgp_v)
-        walk(node, filter_v)
-        return triples, filter_exprs
-
-    def _flatten(node, out):
-        """Recursively collect leaf branches; do not recurse into nested Unions."""
-        if isinstance(node, CompValue) and node.name == "Union":
-            p1 = node.get("p1")
-            p2 = node.get("p2")
-            if p1: _flatten(p1, out)
-            if p2: _flatten(p2, out)
-        elif node is not None:
-            out.append(_branch_content(node))
-
-    branches  = []
-    found_top = [False]
-
-    def top_visitor(node):
-        if node.name == "Union" and not found_top[0]:
-            found_top[0] = True
-            _flatten(node, branches)
-
-    walk(alg, top_visitor)
-    return branches
+    return _extract_top_union_branches(alg)
 
 def has_minus(alg):
 
