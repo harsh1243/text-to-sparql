@@ -1212,6 +1212,60 @@ KNOWN_QUESTION_WORDS = {
     "which", "what",
 }
 
+def _collect_flow_outputs(step_list):
+    """Recursively collect every output_variable produced across steps,
+    union branches, and subquery sub_steps."""
+    outs = set()
+    for s in step_list:
+        if s.get("output_variable"):
+            outs.add(s["output_variable"])
+        for branch in s.get("branches", []):
+            outs |= _collect_flow_outputs(branch)
+        outs |= _collect_flow_outputs(s.get("sub_steps", []))
+    return outs
+
+
+def _collect_flow_inputs(step_list):
+    """Recursively collect every input variable consumed across steps,
+    union branches, and subquery sub_steps."""
+    ins = set()
+    for s in step_list:
+        for k in ("subject_variable", "object_variable"):
+            v = s.get(k)
+            if v: ins.add(v)
+        for branch in s.get("branches", []):
+            ins |= _collect_flow_inputs(branch)
+        ins |= _collect_flow_inputs(s.get("sub_steps", []))
+    return ins
+
+
+def _seed_flow_produced(steps):
+    """Compute the initial set of produced variables: free root variables
+    (consumed but never produced — implicitly bound by KG traversal)."""
+    all_produced = _collect_flow_outputs(steps)
+    all_inputs   = _collect_flow_inputs(steps)
+    free_vars    = all_inputs - all_produced
+    return set(free_vars)
+
+
+def _register_step_outputs(step, produced):
+    """Add a step's auxiliary outputs (seed values, union/subquery
+    sub-outputs) to the produced set before validating its inputs."""
+    act = step.get("action", "")
+    if act == "seed_values":
+        for v in step.get("variables", []):
+            produced.add(v)
+    elif act == "union":
+        for branch in step.get("branches", []):
+            for bs in branch:
+                if bs.get("output_variable"):
+                    produced.add(bs["output_variable"])
+    elif act == "subquery":
+        for ss in step.get("sub_steps", []):
+            if ss.get("output_variable"):
+                produced.add(ss["output_variable"])
+
+
 def _check_variable_flow(steps):
     """Return (True, None) if every step's input variables are either
     produced by a prior step OR are free root variables (appear as input
@@ -1219,50 +1273,11 @@ def _check_variable_flow(steps):
     the KG traversal starting point, e.g. ?film in ?film wdt:P57 ?dir).
 
     Handles union branches, subquery sub_steps, and seed_values."""
-
-    def _all_outputs(step_list):
-        outs = set()
-        for s in step_list:
-            if s.get("output_variable"):
-                outs.add(s["output_variable"])
-            for branch in s.get("branches", []):
-                outs |= _all_outputs(branch)
-            outs |= _all_outputs(s.get("sub_steps", []))
-        return outs
-
-    all_produced = _all_outputs(steps)
-
-    def _all_inputs(step_list):
-        ins = set()
-        for s in step_list:
-            for k in ("subject_variable", "object_variable"):
-                v = s.get(k)
-                if v: ins.add(v)
-            for branch in s.get("branches", []):
-                ins |= _all_inputs(branch)
-            ins |= _all_inputs(s.get("sub_steps", []))
-        return ins
-
-    all_inputs = _all_inputs(steps)
-
-    free_vars = all_inputs - all_produced
-
-    produced = set(free_vars)
+    produced = _seed_flow_produced(steps)
 
     for s in steps:
         act = s.get("action", "")
-        if act == "seed_values":
-            for v in s.get("variables", []):
-                produced.add(v)
-        elif act == "union":
-            for branch in s.get("branches", []):
-                for bs in branch:
-                    if bs.get("output_variable"):
-                        produced.add(bs["output_variable"])
-        elif act == "subquery":
-            for ss in s.get("sub_steps", []):
-                if ss.get("output_variable"):
-                    produced.add(ss["output_variable"])
+        _register_step_outputs(s, produced)
 
         for key in ("subject_variable", "object_variable"):
             v = s.get(key)
