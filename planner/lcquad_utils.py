@@ -174,47 +174,69 @@ def walk(node, visitor):
         for item in node:
             walk(item, visitor)
 
-def collect_bgp_triples(alg):
-    regular, optional, minus_clauses, subquery_triples = [], [], [], []
+def _collect_bgp_triples_in(node):
+    """Walk a subtree and return all triples found in its BGP nodes."""
+    triples = []
+    def inner_v(n):
+        if n.name == "BGP":
+            triples.extend(n.get("triples", []))
+    walk(node, inner_v)
+    return triples
 
+
+def _collect_regular_triples(alg):
+    """Collect triples from all top-level BGP nodes."""
+    regular = []
+    def visitor(node):
+        if node.name == "BGP":
+            regular.extend(node.get("triples", []))
+    walk(alg, visitor)
+    return regular
+
+
+def _collect_subquery_triples(alg):
+    """Collect triples nested inside ToMultiSet (subquery) nodes."""
+    subquery_triples = []
     def subq_visitor(node):
         if node.name == "ToMultiSet":
             inner = node.get("p")
             if inner:
-                def inner_v(n):
-                    if n.name == "BGP": subquery_triples.extend(n.get("triples", []))
-                walk(inner, inner_v)
-
+                subquery_triples.extend(_collect_bgp_triples_in(inner))
     walk(alg, subq_visitor)
+    return subquery_triples
 
-    def visitor(node):
-        if node.name == "BGP":
-            regular.extend(node.get("triples", []))
 
+def _collect_optional_triples(alg):
+    """Collect triples from the right side of LeftJoin (OPTIONAL) nodes."""
+    optional = []
     def opt_visitor(node):
         if node.name == "LeftJoin":
             right = node.get("p2") or node.get("right")
             if right:
-                inner = []
-                def inner_v(n):
-                    if n.name == "BGP": inner.extend(n.get("triples", []))
-                walk(right, inner_v)
-                optional.extend(inner)
+                optional.extend(_collect_bgp_triples_in(right))
+    walk(alg, opt_visitor)
+    return optional
 
+
+def _collect_minus_clauses(alg):
+    """Collect triple clauses from the right side of Minus nodes."""
+    minus_clauses = []
     def minus_visitor(node):
         if node.name == "Minus":
             right = node.get("p2") or node.get("right")
             if right:
-                clause = []
-                def inner_v(n, _c=clause):
-                    if n.name == "BGP": _c.extend(n.get("triples", []))
-                walk(right, inner_v)
+                clause = _collect_bgp_triples_in(right)
                 if clause:
                     minus_clauses.append(clause)
-
-    walk(alg, visitor)
-    walk(alg, opt_visitor)
     walk(alg, minus_visitor)
+    return minus_clauses
+
+
+def collect_bgp_triples(alg):
+    subquery_triples = _collect_subquery_triples(alg)
+    regular          = _collect_regular_triples(alg)
+    optional         = _collect_optional_triples(alg)
+    minus_clauses    = _collect_minus_clauses(alg)
 
     def _tk(t): return (str(t[0]), str(t[1]), str(t[2]))
 
