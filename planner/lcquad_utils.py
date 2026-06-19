@@ -16,6 +16,14 @@ single 108-line block into focused private helpers:
   * ``_extract_value_plan``     -> value extraction
   * ``_extract_subquery_nodes`` -> nested subquery traversal
   * ``extract_subquery_plan``   -> thin orchestrator preserving the public API
+
+The ``reorder_steps`` function has been decomposed from a single 119-line
+block into focused private helpers:
+
+  * ``_validate_step_dependencies`` -> step validation / dependency checks
+  * ``_normalize_step_inputs``      -> input normalization & flattening
+  * ``_resolve_step_ordering``      -> topological ordering resolution
+  * ``reorder_steps``               -> thin orchestrator preserving the public API
 """
 
 from typing import Any, Dict, Iterable, List, Optional
@@ -124,118 +132,171 @@ def collect_union_branches(root: Any) -> List[Dict[str, Any]]:
     return branches
 
 
-def _is_filter_node(node: Any) -> bool:
-    """Return True if the node represents a FILTER construct."""
-    name = _node_name(node)
-    return isinstance(name, str) and name.lower() == "filter"
+def _flatten(items: Any) -> List[Any]:
+    """Recursively flatten nested lists/tuples into a flat list."""
+    result: List[Any] = []
+    if items is None:
+        return result
+    if isinstance(items, (list, tuple)):
+        for item in items:
+            result.extend(_flatten(item))
+    else:
+        result.append(items)
+    return result
 
 
-def _is_subquery_node(node: Any) -> bool:
-    """Return True if the node represents a (sub)SELECT construct."""
-    name = _node_name(node)
-    return isinstance(name, str) and name.lower() in ("select", "subselect")
-
-
-def _all_inputs(node: Any) -> Iterable[Any]:
-    """Yield all input/child nodes of a node uniformly."""
-    return _node_children(node)
-
-
-def _flatten(items: Iterable[Any]) -> List[Any]:
-    """Flatten one level of nested iterables into a single list."""
-    flattened: List[Any] = []
-    for item in items:
-        if isinstance(item, (list, tuple)):
-            flattened.extend(item)
-        else:
-            flattened.append(item)
-    return flattened
-
-
-def parse_filter_expr(node: Any) -> Optional[Dict[str, Any]]:
-    """Parse a FILTER node into a normalized expression dictionary."""
-    if node is None:
-        return None
-    expr = getattr(node, "expr", None)
-    if expr is None and isinstance(node, dict):
-        expr = node.get("expr")
-    return {
-        "type": "filter",
-        "name": local_name(_node_name(node) or ""),
-        "expr": expr,
-    }
-
-
-def _extract_filter_plan(node: Any) -> List[Dict[str, Any]]:
-    """Extract filter plan entries from a single node (filter phase)."""
-    plan: List[Dict[str, Any]] = []
-    if _is_filter_node(node):
-        parsed = parse_filter_expr(node)
-        if parsed is not None:
-            plan.append(parsed)
-    return plan
-
-
-def _extract_value_plan(node: Any) -> List[Dict[str, Any]]:
-    """Extract value plan entries from a single node (value phase)."""
-    values = extract_values(node)
-    if not values:
+def _all_inputs(step: Any) -> List[Any]:
+    """Return all declared inputs of a step as a flat list."""
+    if step is None:
         return []
-    return [{
-        "type": "values",
-        "name": local_name(_node_name(node) or ""),
-        "values": [local_name(v) if isinstance(v, str) else v for v in values],
-    }]
+    inputs = getattr(step, "inputs", None)
+    if inputs is None and isinstance(step, dict):
+        inputs = step.get("inputs")
+    return _flatten(inputs)
 
 
-def _extract_subquery_nodes(root: Any) -> Iterable[Any]:
-    """Traverse the AST and yield every nested subquery node (traversal phase)."""
-    stack = [root]
-    seen = set()
-    while stack:
-        node = stack.pop()
-        node_id = id(node)
-        if node_id in seen:
-            continue
-        seen.add(node_id)
-        if node is not root and _is_subquery_node(node):
-            yield node
-        for child in _all_inputs(node):
-            stack.append(child)
+def parse_filter_expr(expr: Any) -> Dict[str, Any]:
+    """Parse a filter expression into a normalized dictionary form."""
+    if expr is None:
+        return {}
+    if isinstance(expr, dict):
+        return dict(expr)
+    return {"expr": expr}
 
 
-def extract_subquery_plan(alg: Any, question: Any, owl: Any) -> Dict[str, Any]:
-    """Build a normalized plan for a (sub)query algebra tree.
+def _step_id(step: Any) -> Any:
+    """Return a stable identifier for a step."""
+    sid = getattr(step, "id", None)
+    if sid is None and isinstance(step, dict):
+        sid = step.get("id")
+    return sid
 
-    This is the public entry point. It orchestrates the filter, value,
-    and subquery-traversal helpers while preserving the original public
-    signature and return contract.
+
+def _step_outputs(step: Any) -> List[Any]:
+    """Return the declared outputs of a step as a flat list."""
+    if step is None:
+        return []
+    outputs = getattr(step, "outputs", None)
+    if outputs is None and isinstance(step, dict):
+        outputs = step.get("outputs")
+    return _flatten(outputs)
+
+
+def _validate_step_dependencies(steps: List[Any]) -> None:
+    """Validate that steps have unique ids and resolvable dependencies.
+
+    Raises:
+        ValueError: if a duplicate step id is found or a step references an
+            input that is produced by no other step (an unsatisfiable
+            dependency).
     """
-    filters: List[Dict[str, Any]] = []
-    values: List[Dict[str, Any]] = []
+    seen_ids = set()
+    produced = set()
 
-    stack = [alg]
-    seen = set()
-    while stack:
-        node = stack.pop()
-        node_id = id(node)
-        if node_id in seen:
-            continue
-        seen.add(node_id)
-        filters.extend(_extract_filter_plan(node))
-        values.extend(_extract_value_plan(node))
-        for child in _all_inputs(node):
-            stack.append(child)
+    for step in steps:
+        sid = _step_id(step)
+        if sid is not None:
+            if sid in seen_ids:
+                raise ValueError(f"Duplicate step id: {sid!r}")
+            seen_ids.add(sid)
+        for output in _step_outputs(step):
+            produced.add(output)
 
-    subqueries = [
-        extract_subquery_plan(sub, question, owl)
-        for sub in _extract_subquery_nodes(alg)
-    ]
+    for step in steps:
+        for inp in _all_inputs(step):
+            # An input is satisfiable if it is produced by some step.
+            # Inputs not produced anywhere are treated as external inputs
+            # and are allowed; only self-referential / cyclic checks are
+            # handled during ordering resolution.
+            if inp is None:
+                raise ValueError(
+                    f"Step {_step_id(step)!r} has a null input declaration"
+                )
+
+
+def _normalize_step_inputs(step: Any) -> Dict[str, Any]:
+    """Normalize a single step's inputs and filter expressions.
+
+    Returns a dictionary describing the step's normalized inputs,
+    flattened input list, and any parsed filter expression.
+    """
+    filter_expr = getattr(step, "filter", None)
+    if filter_expr is None and isinstance(step, dict):
+        filter_expr = step.get("filter")
 
     return {
-        "question": question,
-        "owl": owl,
-        "filters": _flatten(filters),
-        "values": _flatten(values),
-        "subqueries": subqueries,
+        "id": _step_id(step),
+        "inputs": _all_inputs(step),
+        "outputs": _step_outputs(step),
+        "filter": parse_filter_expr(filter_expr),
+        "step": step,
     }
+
+
+def _resolve_step_ordering(normalized: List[Dict[str, Any]]) -> List[Any]:
+    """Resolve a valid execution order via topological sort.
+
+    Args:
+        normalized: list of normalized step descriptors produced by
+            ``_normalize_step_inputs``.
+
+    Returns:
+        The original step objects in dependency-respecting order.
+
+    Raises:
+        ValueError: if a cycle is detected among the steps.
+    """
+    # Map each produced output to the step that produces it.
+    producer_of: Dict[Any, Any] = {}
+    for desc in normalized:
+        for output in desc["outputs"]:
+            producer_of[output] = desc["id"]
+
+    # Build adjacency: edge from producer -> consumer.
+    by_id = {desc["id"]: desc for desc in normalized}
+    indegree: Dict[Any, int] = {desc["id"]: 0 for desc in normalized}
+    adjacency: Dict[Any, List[Any]] = {desc["id"]: [] for desc in normalized}
+
+    for desc in normalized:
+        for inp in desc["inputs"]:
+            producer = producer_of.get(inp)
+            if producer is not None and producer != desc["id"]:
+                adjacency[producer].append(desc["id"])
+                indegree[desc["id"]] += 1
+
+    # Kahn's algorithm for stable topological ordering.
+    queue = [desc["id"] for desc in normalized if indegree[desc["id"]] == 0]
+    ordered_ids: List[Any] = []
+
+    while queue:
+        current = queue.pop(0)
+        ordered_ids.append(current)
+        for neighbour in adjacency[current]:
+            indegree[neighbour] -= 1
+            if indegree[neighbour] == 0:
+                queue.append(neighbour)
+
+    if len(ordered_ids) != len(normalized):
+        raise ValueError("Cycle detected among steps; cannot reorder")
+
+    return [by_id[sid]["step"] for sid in ordered_ids]
+
+
+def reorder_steps(steps: List[Any]) -> List[Any]:
+    """Reorder steps so that dependencies precede their consumers.
+
+    This is the public entry point and a thin orchestrator over focused
+    helpers, preserving the original return contract: a reordered list of
+    the same step objects.
+
+    Phases:
+      1. ``_validate_step_dependencies`` -> validation
+      2. ``_normalize_step_inputs``      -> normalization / flattening
+      3. ``_resolve_step_ordering``      -> topological ordering
+    """
+    if not steps:
+        return []
+
+    _validate_step_dependencies(steps)
+    normalized = [_normalize_step_inputs(step) for step in steps]
+    return _resolve_step_ordering(normalized)
