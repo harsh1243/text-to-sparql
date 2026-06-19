@@ -1288,6 +1288,74 @@ def _check_variable_flow(steps):
 
     return True, None
 
+_HOP_ACTIONS = {
+    "find_object", "find_subjects", "find_statement", "filter_statement",
+    "find_by_type", "optional_find", "left_join", "optional_expand",
+    "verify_fact", "find_qualifier", "property_path"
+}
+
+
+def _validate_hop_count(steps, hints):
+    """Reject SELECT plans where every triple was dropped or misclassified."""
+    hop_count  = sum(1 for s in steps if s.get("action") in _HOP_ACTIONS)
+    query_form = hints.get("query_form", "SELECT")
+    if hop_count == 0 and query_form != "ASK":
+        return False, "hop_count=0 on a SELECT query: all triples were dropped or misclassified"
+    return True, None
+
+
+def _validate_bgp_structure(steps):
+    """Validate required keys and step numbering across all plan steps."""
+    for s in steps:
+        for required_key in ("step", "action", "semantic_type"):
+            if required_key not in s:
+                return False, f"step missing required key '{required_key}': {s}"
+
+    for i, s in enumerate(steps):
+        if s["step"] != i + 1:
+            return False, f"step numbering broken at position {i}: got step={s['step']}"
+
+    return True, None
+
+
+def _validate_variables(steps):
+    """Validate variable flow and detect output/filter variable collisions."""
+    flow_ok, flow_err = _check_variable_flow(steps)
+    if not flow_ok:
+        return False, f"broken variable flow: {flow_err}"
+
+    for s in steps:
+        ov = s.get("output_variable")
+        fv = s.get("filter_variable")
+        if ov and fv and ov == fv:
+            return False, f"step {s['step']}: output_variable == filter_variable == {ov}"
+
+    return True, None
+
+
+def _validate_t2_constraints(sparql_query, endpoint_url):
+    """Execute the gold SPARQL against the endpoint and reject empty results."""
+    try:
+        import urllib.request, urllib.parse
+        encoded = urllib.parse.urlencode({"query": sparql_query, "format": "json"})
+        req = urllib.request.Request(
+            f"{endpoint_url}?{encoded}",
+            headers={"User-Agent": "sparql-planner-filter/1.0",
+                     "Accept": "application/sparql-results+json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+
+        if "boolean" in data:
+            return True, None
+        results = data.get("results", {}).get("bindings", [])
+        if not results:
+            return False, "gold SPARQL returned empty results (stale entity ID or wrong query)"
+    except Exception:
+        pass
+
+    return True, None
+
+
 def is_valid_training_sample(plan, for_t2=False, sparql_query=None, endpoint_url=None):
     """
     Returns (is_valid: bool, rejection_reason: str | None).
@@ -1310,54 +1378,22 @@ def is_valid_training_sample(plan, for_t2=False, sparql_query=None, endpoint_url
     steps = plan.get("steps", [])
     hints = plan.get("sparql_hints", {})
 
-    _HOP_ACTIONS = {
-        "find_object", "find_subjects", "find_statement", "filter_statement",
-        "find_by_type", "optional_find", "left_join", "optional_expand",
-        "verify_fact", "find_qualifier", "property_path"
-    }
-    hop_count  = sum(1 for s in steps if s.get("action") in _HOP_ACTIONS)
-    query_form = hints.get("query_form", "SELECT")
-    if hop_count == 0 and query_form != "ASK":
-        return False, f"hop_count=0 on a SELECT query: all triples were dropped or misclassified"
+    ok, reason = _validate_hop_count(steps, hints)
+    if not ok:
+        return False, reason
 
-    for s in steps:
-        for required_key in ("step", "action", "semantic_type"):
-            if required_key not in s:
-                return False, f"step missing required key '{required_key}': {s}"
+    ok, reason = _validate_bgp_structure(steps)
+    if not ok:
+        return False, reason
 
-    for i, s in enumerate(steps):
-        if s["step"] != i + 1:
-            return False, f"step numbering broken at position {i}: got step={s['step']}"
-
-    flow_ok, flow_err = _check_variable_flow(steps)
-    if not flow_ok:
-        return False, f"broken variable flow: {flow_err}"
-
-    for s in steps:
-        ov = s.get("output_variable")
-        fv = s.get("filter_variable")
-        if ov and fv and ov == fv:
-            return False, f"step {s['step']}: output_variable == filter_variable == {ov}"
+    ok, reason = _validate_variables(steps)
+    if not ok:
+        return False, reason
 
     if for_t2 and endpoint_url and sparql_query:
-        try:
-            import urllib.request, urllib.parse
-            encoded = urllib.parse.urlencode({"query": sparql_query, "format": "json"})
-            req = urllib.request.Request(
-                f"{endpoint_url}?{encoded}",
-                headers={"User-Agent": "sparql-planner-filter/1.0",
-                         "Accept": "application/sparql-results+json"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-
-            if "boolean" in data:
-                return True, None
-            results = data.get("results", {}).get("bindings", [])
-            if not results:
-                return False, "gold SPARQL returned empty results (stale entity ID or wrong query)"
-        except Exception as e:
-
-            pass
+        ok, reason = _validate_t2_constraints(sparql_query, endpoint_url)
+        if not ok:
+            return False, reason
 
     return True, None
 
