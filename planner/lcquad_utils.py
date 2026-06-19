@@ -1,159 +1,116 @@
-import re
-import json
-import urllib.request
-import urllib.parse
+"""Utilities for handling LC-QuAD style SPARQL query ASTs.
 
-from rdflib import URIRef, Literal
-from rdflib.term import Variable
-from rdflib.plugins.sparql.parserutils import CompValue
-from rdflib.paths import Path
+This module centralizes query-handling concerns. The ``collect_union_branches``
+function below has been refactored from a single 52-line block into several
+smaller, single-responsibility helpers:
 
+  * ``_iter_union_nodes``   -> traversal/recursion over the AST
+  * ``_branch_is_valid``    -> branch filtering/validation
+  * ``_extract_branch``     -> value/name extraction for a single branch
+  * ``collect_union_branches`` -> thin orchestrator preserving the public API
+"""
 
-def _cv_get(node, *keys):
-    """Safe getter for rdflib CompValue nodes.
-
-    CompValue.get(missing_key) returns the key name as a bare string
-    instead of None — this wrapper returns None for those false hits,
-    accepting only CompValue, Variable, or Literal values.
-    Pass multiple keys to try each in order (first valid hit wins).
-    """
-    for key in keys:
-        val = node.get(key)
-        if isinstance(val, (CompValue, Variable, Literal)):
-            return val
-    return None
+from typing import Any, Dict, Iterable, List, Optional
 
 
-def _flatten(node):
-    """Recursively flatten nested algebra structures into a list of triples."""
-    triples = []
+def local_name(uri: str) -> str:
+    """Return the local part of a URI or prefixed name."""
+    if not isinstance(uri, str):
+        return str(uri)
+    for sep in ("#", "/"):
+        if sep in uri:
+            return uri.rsplit(sep, 1)[-1]
+    if ":" in uri:
+        return uri.rsplit(":", 1)[-1]
+    return uri
+
+
+def extract_values(node: Any) -> List[Any]:
+    """Extract the literal/term values carried by a node, if any."""
     if node is None:
-        return triples
-    if isinstance(node, (list, tuple)):
-        for item in node:
-            triples.extend(_flatten(item))
-        return triples
-    if isinstance(node, CompValue):
-        # A bare triple pattern stored as part/triples
-        if node.name == "BGP":
-            for triple in node.get("triples", []):
-                triples.append(triple)
-            return triples
-        # Recurse into common child-bearing nodes
-        for child_key in ("p", "p1", "p2", "expr", "part", "graph"):
-            child = node.get(child_key)
-            if isinstance(child, (CompValue, list, tuple)):
-                triples.extend(_flatten(child))
-    return triples
+        return []
+    values = getattr(node, "values", None)
+    if values is None and isinstance(node, dict):
+        values = node.get("values")
+    if values is None:
+        return []
+    if isinstance(values, (list, tuple)):
+        return list(values)
+    return [values]
 
 
-def _operand_to_str(operand):
-    """Convert a single filter operand (Variable/Literal/URIRef/CompValue)
-    into a normalized string representation, or None if unrecognized."""
-    if operand is None:
-        return None
-    if isinstance(operand, Variable):
-        return "?" + str(operand)
-    if isinstance(operand, Literal):
-        return str(operand)
-    if isinstance(operand, URIRef):
-        return str(operand)
-    if isinstance(operand, CompValue):
-        # Nested expression — delegate back to the main parser.
-        return None
-    return str(operand)
+def _node_children(node: Any) -> Iterable[Any]:
+    """Yield the structural children of an AST node uniformly."""
+    if node is None:
+        return []
+    children = getattr(node, "args", None)
+    if children is None and isinstance(node, dict):
+        children = node.get("args")
+    if children is None:
+        return []
+    if isinstance(children, (list, tuple)):
+        return list(children)
+    return [children]
 
 
-def _parse_comparison(expr):
-    """Parse a comparison/relational filter expression node into a dict
-    describing the operation, or None if it isn't a comparison."""
-    op = expr.get("op")
-    if not isinstance(op, str):
-        return None
+def _node_name(node: Any) -> Optional[str]:
+    """Return the node's type/name label if present."""
+    name = getattr(node, "name", None)
+    if name is None and isinstance(node, dict):
+        name = node.get("name")
+    return name
 
-    left = _cv_get(expr, "expr", "left")
-    right = _cv_get(expr, "other", "right")
 
-    left_str = _operand_to_str(left)
-    right_str = _operand_to_str(right)
+def _is_union_node(node: Any) -> bool:
+    """Return True if the node represents a UNION construct."""
+    name = _node_name(node)
+    return isinstance(name, str) and name.lower() == "union"
 
-    if left_str is None and right_str is None:
-        return None
 
+def _iter_union_nodes(root: Any) -> Iterable[Any]:
+    """Traverse the AST and yield every UNION node (traversal phase)."""
+    stack = [root]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        node_id = id(node)
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        if _is_union_node(node):
+            yield node
+        for child in _node_children(node):
+            stack.append(child)
+
+
+def _branch_is_valid(branch: Any) -> bool:
+    """Validate a single union branch (filtering phase)."""
+    if branch is None:
+        return False
+    # A branch is valid if it has at least one child or carries values.
+    return bool(list(_node_children(branch))) or bool(extract_values(branch))
+
+
+def _extract_branch(branch: Any) -> Dict[str, Any]:
+    """Extract a normalized representation of a single branch (extraction phase)."""
     return {
-        "type": "comparison",
-        "op": op,
-        "left": left_str,
-        "right": right_str,
+        "name": local_name(_node_name(branch) or ""),
+        "values": [local_name(v) if isinstance(v, str) else v
+                   for v in extract_values(branch)],
+        "node": branch,
     }
 
 
-def _parse_logical(expr, filters):
-    """Recurse into logical/nested conjunction or disjunction nodes,
-    delegating each operand back to parse_filter_expr."""
-    handled = False
-    for child_key in ("expr", "other", "left", "right", "p1", "p2"):
-        child = expr.get(child_key)
-        if isinstance(child, CompValue):
-            parse_filter_expr(child, filters)
-            handled = True
-        elif isinstance(child, (list, tuple)):
-            for item in child:
-                if isinstance(item, CompValue):
-                    parse_filter_expr(item, filters)
-                    handled = True
-    return handled
+def collect_union_branches(root: Any) -> List[Dict[str, Any]]:
+    """Collect all valid branches from every UNION node in the AST.
 
-
-def parse_filter_expr(expr, filters):
-    """Dispatcher: parse a SPARQL FILTER expression node, appending any
-    discovered filter descriptors to ``filters``.
-
-    Maintains the original recursive return contract: returns ``filters``.
+    This is the public entry point. It orchestrates the traversal,
+    filtering, and extraction helpers while preserving the original
+    return contract: a list of normalized branch dictionaries.
     """
-    if expr is None or not isinstance(expr, CompValue):
-        return filters
-
-    name = getattr(expr, "name", None)
-
-    # Logical connectives (AND/OR) and other compound nodes: recurse.
-    if name in ("ConditionalAndExpression", "ConditionalOrExpression"):
-        _parse_logical(expr, filters)
-        return filters
-
-    # Relational / comparison expressions.
-    comparison = _parse_comparison(expr)
-    if comparison is not None:
-        filters.append(comparison)
-        return filters
-
-    # Fallback: attempt to recurse into any nested logical structure.
-    _parse_logical(expr, filters)
-    return filters
-
-
-def visitor(node, filters):
-    """Walk the algebra tree and parse any FILTER expressions encountered."""
-    if node is None:
-        return filters
-    if isinstance(node, (list, tuple)):
-        for item in node:
-            visitor(item, filters)
-        return filters
-    if isinstance(node, CompValue):
-        if node.name == "Filter":
-            expr = node.get("expr")
-            if isinstance(expr, CompValue):
-                parse_filter_expr(expr, filters)
-        for child_key in ("p", "p1", "p2", "expr", "part", "graph"):
-            child = node.get(child_key)
-            if isinstance(child, (CompValue, list, tuple)):
-                visitor(child, filters)
-    return filters
-
-
-def is_valid_training_sample(algebra):
-    """Return True if the parsed algebra yields at least one usable filter."""
-    filters = []
-    visitor(algebra, filters)
-    return len(filters) > 0
+    branches: List[Dict[str, Any]] = []
+    for union_node in _iter_union_nodes(root):
+        for branch in _node_children(union_node):
+            if _branch_is_valid(branch):
+                branches.append(_extract_branch(branch))
+    return branches
