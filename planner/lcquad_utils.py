@@ -722,6 +722,125 @@ def extract_agg_info_from_algebra(inner_alg, agg_alias=None):
     walk(inner_alg, visitor)
     return aggs
 
+def _make_step_counter():
+    """Return a (next_step) closure producing incrementing step numbers."""
+    inner_num = [0]
+    def inner_next():
+        inner_num[0] += 1
+        return inner_num[0]
+    return inner_next
+
+
+def _bgp_triple_steps(bgps, inner_next):
+    """Build find_object / find_subjects steps from a subquery's BGP triples."""
+    steps = []
+    for s, p, o in bgps:
+        if is_entity_uri(s) and isinstance(o, Variable):
+            steps.append({
+                "step": inner_next(), "action": "find_object",
+                "property": local_name(str(p)),
+                "subject_variable": safe_var(str(s)),
+                "output_variable": f"?{str(o)}",
+                "semantic_type": "PROPERTY"
+            })
+        elif isinstance(s, Variable) and is_entity_uri(o):
+            steps.append({
+                "step": inner_next(), "action": "find_subjects",
+                "property": local_name(str(p)),
+                "object_variable": safe_var(str(o)),
+                "output_variable": f"?{str(s)}",
+                "semantic_type": "PROPERTY"
+            })
+        elif isinstance(s, Variable) and isinstance(o, Variable):
+            steps.append({
+                "step": inner_next(), "action": "find_object",
+                "property": local_name(str(p)),
+                "subject_variable": f"?{str(s)}",
+                "output_variable": f"?{str(o)}",
+                "semantic_type": "PROPERTY"
+            })
+    return steps
+
+
+def _collect_inner_group_vars(inner):
+    """Collect GROUP BY variables from an inner subquery algebra tree."""
+    inner_group_vars = []
+    def _find_group(n):
+        if isinstance(n, CompValue) and n.name == "Group":
+            for v in (n.get("expr") or []):
+                if isinstance(v, Variable):
+                    inner_group_vars.append(str(v))
+        if isinstance(n, CompValue):
+            for val in n.values(): _find_group(val)
+        elif isinstance(n, list):
+            for item in n: _find_group(item)
+    _find_group(inner)
+    return inner_group_vars
+
+
+def _collect_inner_agg_alias(inner):
+    """Map internal aggregate var names to user aliases via Extend nodes."""
+    agg_alias = {}
+    def _find_extend(n):
+        if isinstance(n, CompValue) and n.name == "Extend":
+            var  = n.get("var")
+            expr = n.get("expr")
+            if isinstance(var, Variable) and isinstance(expr, Variable):
+                agg_alias[str(expr)] = str(var)
+        if isinstance(n, CompValue):
+            for val in n.values(): _find_extend(val)
+        elif isinstance(n, list):
+            for item in n: _find_extend(item)
+    _find_extend(inner)
+    return agg_alias
+
+
+def _group_agg_limit_steps(inner, inner_order, inner_next):
+    """Build group_by / aggregate / limit steps for an inner subquery."""
+    steps = []
+    inner_group_vars = _collect_inner_group_vars(inner)
+    agg_alias        = _collect_inner_agg_alias(inner)
+    inner_aggs       = extract_agg_info_from_algebra(inner, agg_alias)
+
+    if inner_group_vars:
+        steps.append({
+            "step": inner_next(), "action": "group_by",
+            "description": f"group by {', '.join('?' + v for v in inner_group_vars)}",
+            "group_variables": [f"?{v}" for v in inner_group_vars],
+            "semantic_type": "MODIFIER"
+        })
+
+    for agg in inner_aggs:
+        steps.append({
+            "step": inner_next(), "action": "aggregate",
+            "description": f"apply {agg['function']} over {agg['target']}",
+            "function": agg["function"],
+            "target_variable": agg["target"],
+            "output_variable": agg["out_var"],
+            "semantic_type": "AGGREGATION"
+        })
+
+    if inner_order["has_limit"]:
+        steps.append({
+            "step": inner_next(), "action": "limit",
+            "n": inner_order["limit_value"],
+            "semantic_type": "MODIFIER"
+        })
+    return steps
+
+
+def _build_subquery_plan(inner):
+    """Assemble the full step list for a single inner SELECT subquery."""
+    inner_next = _make_step_counter()
+
+    bgps, _opts, _inner_minus = collect_bgp_triples(inner)
+    inner_order = extract_order_limit(inner)
+
+    steps = _bgp_triple_steps(bgps, inner_next)
+    steps += _group_agg_limit_steps(inner, inner_order, inner_next)
+    return {"steps": steps}
+
+
 def extract_subquery_plan(alg, question="", owl=None):
     """
     Walk algebra looking for ToMultiSet nodes (inner SELECT subqueries).
@@ -733,98 +852,8 @@ def extract_subquery_plan(alg, question="", owl=None):
         if node.name == "ToMultiSet":
             inner = node.get("p")
             if inner:
-
                 try:
-                    inner_steps = []
-                    inner_num   = [0]
-                    def inner_next():
-                        inner_num[0] += 1
-                        return inner_num[0]
-
-                    bgps, opts, _inner_minus = collect_bgp_triples(inner)
-                    inner_order = extract_order_limit(inner)
-
-                    for s, p, o in bgps:
-                        if is_entity_uri(s) and isinstance(o, Variable):
-                            inner_steps.append({
-                                "step": inner_next(), "action": "find_object",
-                                "property": local_name(str(p)),
-                                "subject_variable": safe_var(str(s)),
-                                "output_variable": f"?{str(o)}",
-                                "semantic_type": "PROPERTY"
-                            })
-                        elif isinstance(s, Variable) and is_entity_uri(o):
-                            inner_steps.append({
-                                "step": inner_next(), "action": "find_subjects",
-                                "property": local_name(str(p)),
-                                "object_variable": safe_var(str(o)),
-                                "output_variable": f"?{str(s)}",
-                                "semantic_type": "PROPERTY"
-                            })
-                        elif isinstance(s, Variable) and isinstance(o, Variable):
-                            inner_steps.append({
-                                "step": inner_next(), "action": "find_object",
-                                "property": local_name(str(p)),
-                                "subject_variable": f"?{str(s)}",
-                                "output_variable": f"?{str(o)}",
-                                "semantic_type": "PROPERTY"
-                            })
-
-                    inner_group_vars = []
-                    def _find_group(n):
-                        if isinstance(n, CompValue) and n.name == "Group":
-                            for v in (n.get("expr") or []):
-                                if isinstance(v, Variable):
-                                    inner_group_vars.append(str(v))
-                        if isinstance(n, CompValue):
-                            for val in n.values(): _find_group(val)
-                        elif isinstance(n, list):
-                            for item in n: _find_group(item)
-                    _find_group(inner)
-
-                    _agg_alias = {}
-                    def _find_extend(n):
-                        if isinstance(n, CompValue) and n.name == "Extend":
-                            var  = n.get("var")
-                            expr = n.get("expr")
-                            if isinstance(var, Variable) and isinstance(expr, Variable):
-                                _agg_alias[str(expr)] = str(var)
-                        if isinstance(n, CompValue):
-                            for val in n.values(): _find_extend(val)
-                        elif isinstance(n, list):
-                            for item in n: _find_extend(item)
-                    _find_extend(inner)
-
-                    inner_gb = {"has_group_by": bool(inner_group_vars),
-                                "group_vars": inner_group_vars}
-                    inner_aggs = extract_agg_info_from_algebra(inner, _agg_alias)
-
-                    if inner_gb["has_group_by"]:
-                        inner_steps.append({
-                            "step": inner_next(), "action": "group_by",
-                            "description": f"group by {', '.join('?' + v for v in inner_gb['group_vars'])}",
-                            "group_variables": [f"?{v}" for v in inner_gb["group_vars"]],
-                            "semantic_type": "MODIFIER"
-                        })
-
-                    for agg in inner_aggs:
-                        inner_steps.append({
-                            "step": inner_next(), "action": "aggregate",
-                            "description": f"apply {agg['function']} over {agg['target']}",
-                            "function": agg["function"],
-                            "target_variable": agg["target"],
-                            "output_variable": agg["out_var"],
-                            "semantic_type": "AGGREGATION"
-                        })
-
-                    if inner_order["has_limit"]:
-                        inner_steps.append({
-                            "step": inner_next(), "action": "limit",
-                            "n": inner_order["limit_value"],
-                            "semantic_type": "MODIFIER"
-                        })
-
-                    subqueries.append({"steps": inner_steps})
+                    subqueries.append(_build_subquery_plan(inner))
                 except Exception as e:
                     import warnings
                     warnings.warn(f"[extract_subquery_plan] inner subquery parse failed: {e}")
