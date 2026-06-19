@@ -174,47 +174,69 @@ def walk(node, visitor):
         for item in node:
             walk(item, visitor)
 
-def collect_bgp_triples(alg):
-    regular, optional, minus_clauses, subquery_triples = [], [], [], []
+def _collect_bgp_triples_in(node):
+    """Walk a subtree and return all triples found in its BGP nodes."""
+    triples = []
+    def inner_v(n):
+        if n.name == "BGP":
+            triples.extend(n.get("triples", []))
+    walk(node, inner_v)
+    return triples
 
+
+def _collect_regular_triples(alg):
+    """Collect triples from all top-level BGP nodes."""
+    regular = []
+    def visitor(node):
+        if node.name == "BGP":
+            regular.extend(node.get("triples", []))
+    walk(alg, visitor)
+    return regular
+
+
+def _collect_subquery_triples(alg):
+    """Collect triples nested inside ToMultiSet (subquery) nodes."""
+    subquery_triples = []
     def subq_visitor(node):
         if node.name == "ToMultiSet":
             inner = node.get("p")
             if inner:
-                def inner_v(n):
-                    if n.name == "BGP": subquery_triples.extend(n.get("triples", []))
-                walk(inner, inner_v)
-
+                subquery_triples.extend(_collect_bgp_triples_in(inner))
     walk(alg, subq_visitor)
+    return subquery_triples
 
-    def visitor(node):
-        if node.name == "BGP":
-            regular.extend(node.get("triples", []))
 
+def _collect_optional_triples(alg):
+    """Collect triples from the right side of LeftJoin (OPTIONAL) nodes."""
+    optional = []
     def opt_visitor(node):
         if node.name == "LeftJoin":
             right = node.get("p2") or node.get("right")
             if right:
-                inner = []
-                def inner_v(n):
-                    if n.name == "BGP": inner.extend(n.get("triples", []))
-                walk(right, inner_v)
-                optional.extend(inner)
+                optional.extend(_collect_bgp_triples_in(right))
+    walk(alg, opt_visitor)
+    return optional
 
+
+def _collect_minus_clauses(alg):
+    """Collect triple clauses from the right side of Minus nodes."""
+    minus_clauses = []
     def minus_visitor(node):
         if node.name == "Minus":
             right = node.get("p2") or node.get("right")
             if right:
-                clause = []
-                def inner_v(n, _c=clause):
-                    if n.name == "BGP": _c.extend(n.get("triples", []))
-                walk(right, inner_v)
+                clause = _collect_bgp_triples_in(right)
                 if clause:
                     minus_clauses.append(clause)
-
-    walk(alg, visitor)
-    walk(alg, opt_visitor)
     walk(alg, minus_visitor)
+    return minus_clauses
+
+
+def collect_bgp_triples(alg):
+    subquery_triples = _collect_subquery_triples(alg)
+    regular          = _collect_regular_triples(alg)
+    optional         = _collect_optional_triples(alg)
+    minus_clauses    = _collect_minus_clauses(alg)
 
     def _tk(t): return (str(t[0]), str(t[1]), str(t[2]))
 
@@ -246,161 +268,181 @@ def collect_filters(alg):
     walk(alg, visitor)
     return filters
 
+def _arg_var(arg, default="?value"):
+    """Resolve a variable name from a possibly-nested filter argument."""
+    if isinstance(arg, CompValue):
+        inner = _cv_get(arg, "arg", "arg1")
+        return f"?{str(inner)}" if isinstance(inner, Variable) else default
+    return f"?{str(arg)}" if isinstance(arg, Variable) else default
+
+
+def _clean_literal(val):
+    """Strip quotes and datatype suffix from a literal-like value."""
+    return str(val).strip("'\"").split("^^")[0] if val else ""
+
+
+def _parse_exists(expr, name):
+    if "Exists" in name and "NotExists" not in name:
+        return {"type": "exists", "expr": expr}
+    if "NotExists" in name or "notexists" in name.lower():
+        return {"type": "not_exists", "expr": expr}
+    return None
+
+
+def _parse_relational(expr):
+    op_map = {"=": "equals", "!=": "not_equals", ">": "greater_than",
+              "<": "less_than", ">=": "gte", "<=": "lte"}
+    op       = str(expr.get("op", ""))
+    lhs      = expr.get("expr")
+    rhs      = expr.get("other")
+    lhs_name = getattr(lhs, "name", "") or ""
+
+    if "YEAR" in lhs_name.upper():
+        arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
+        var = f"?{str(arg)}" if isinstance(arg, Variable) else "?date"
+        return {"type": "date_filter", "variable": var,
+                "operator": op_map.get(op, op),
+                "value": str(rhs), "value_type": "year",
+                "apply_fn": "YEAR"}
+
+    if "LANG" in lhs_name.upper():
+        arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
+        var = f"?{str(arg)}" if isinstance(arg, Variable) else "?label"
+        return {"type": "lang_filter", "variable": var, "value": str(rhs)}
+
+    if "CONTAINS" in lhs_name.upper():
+        arg = lhs.get("arg") if isinstance(lhs, CompValue) else None
+        var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
+        return {"type": "string_filter", "variable": var,
+                "operator": "contains", "value": str(rhs), "value_type": "string"}
+
+    if isinstance(rhs, Literal):
+        rhs_dt  = str(getattr(rhs, "datatype", "") or "")
+        rhs_val = str(rhs)
+        var     = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
+
+        is_date = ("date" in rhs_dt.lower() or
+                   bool(re.match(r'\d{4}-\d{2}-\d{2}', rhs_val)))
+        if is_date:
+            return {"type": "date_filter", "variable": var,
+                    "operator": op_map.get(op, op),
+                    "value": rhs_val, "value_type": "date"}
+        try:
+            float(rhs_val)
+            return {"type": "numeric_filter", "variable": var,
+                    "operator": op_map.get(op, op),
+                    "value": rhs_val, "value_type": "number"}
+        except (ValueError, TypeError):
+            pass
+        return {"type": "string_filter", "variable": var,
+                "operator": op_map.get(op, op),
+                "value": rhs_val, "value_type": "string"}
+
+    if isinstance(rhs, URIRef):
+        var = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
+        return {"type": "string_filter", "variable": var,
+                "operator": op_map.get(op, op),
+                "value": local_name(str(rhs)), "value_type": "uri"}
+
+    return None
+
+
+def _parse_regex(expr):
+    text    = _cv_get(expr, "text", "arg")
+    pattern = _cv_get(expr, "pattern", "other")
+    var = f"?{str(text)}" if isinstance(text, Variable) else "?value"
+    return {"type": "regex_filter", "variable": var,
+            "pattern": str(pattern).strip('"').split("^^")[0] if pattern else "",
+            "value_type": "string"}
+
+
+def _parse_contains(expr):
+    arg = _cv_get(expr, "arg1", "arg")
+    val = _cv_get(expr, "arg2", "other", "pattern")
+
+    arg_name = getattr(arg, "name", "") or ""
+    if any(fn in arg_name.upper() for fn in ("YEAR", "MONTH", "DAY")):
+        inner_arg = _cv_get(arg, "arg") if isinstance(arg, CompValue) else None
+        date_var  = f"?{str(inner_arg)}" if isinstance(inner_arg, Variable) else "?date"
+        val_str   = _clean_literal(val)
+        val_type  = "year" if "YEAR" in arg_name.upper() else "date"
+        fn_name = "YEAR" if "YEAR" in arg_name.upper() else ("MONTH" if "MONTH" in arg_name.upper() else "DAY")
+        return {"type": "date_filter", "variable": date_var,
+                "operator": "equals", "value": val_str, "value_type": val_type,
+                "apply_fn": fn_name}
+
+    return {"type": "string_filter", "variable": _arg_var(arg),
+            "operator": "contains",
+            "value": _clean_literal(val),
+            "value_type": "string"}
+
+
+def _parse_str_op(expr, operator):
+    arg = _cv_get(expr, "arg1", "arg")
+    val = _cv_get(expr, "arg2", "other")
+    return {"type": "string_filter", "variable": _arg_var(arg),
+            "operator": operator,
+            "value": _clean_literal(val),
+            "value_type": "string"}
+
+
+def _parse_logical_op(expr, name):
+    raw_expr = expr.get("expr", [])
+    if raw_expr is None:
+        raw_expr = []
+    parts = list(raw_expr) if isinstance(raw_expr, list) else [raw_expr]
+
+    other = expr.get("other")
+    if other is not None:
+        parts = parts + (list(other) if isinstance(other, list) else [other])
+    results = [parse_filter_expr(p) for p in parts if p is not None]
+    results = [r for r in results if r and r.get("type") != "unknown"]
+    if len(results) == 0: return {"type": "unknown", "raw": str(expr)}
+    if len(results) == 1: return results[0]
+    return {"type": "compound",
+            "logic": "AND" if "And" in name else "OR",
+            "parts": results}
+
+
+def _parse_in(expr):
+    lhs  = _cv_get(expr, "expr", "op1")
+    vals = expr.get("other") or []
+    var  = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
+    val_list = [str(v) for v in (vals if isinstance(vals, list) else [vals])]
+    return {"type": "in_filter", "variable": var, "values": val_list}
+
+
 def parse_filter_expr(expr):
     if expr is None:
         return None
     name = getattr(expr, "name", "") or ""
 
-    if "Exists" in name and "NotExists" not in name:
-        return {"type": "exists", "expr": expr}
-
-    if "NotExists" in name or "notexists" in name.lower():
-        return {"type": "not_exists", "expr": expr}
+    exists = _parse_exists(expr, name)
+    if exists is not None:
+        return exists
 
     if name == "RelationalExpression":
-        op_map = {"=": "equals", "!=": "not_equals", ">": "greater_than",
-                  "<": "less_than", ">=": "gte", "<=": "lte"}
-        op       = str(expr.get("op", ""))
-        lhs      = expr.get("expr")
-        rhs      = expr.get("other")
-        lhs_name = getattr(lhs, "name", "") or ""
-
-        if "YEAR" in lhs_name.upper():
-            arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?date"
-
-            return {"type": "date_filter", "variable": var,
-                    "operator": op_map.get(op, op),
-                    "value": str(rhs), "value_type": "year",
-                    "apply_fn": "YEAR"}
-
-        if "LANG" in lhs_name.upper():
-            arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?label"
-            return {"type": "lang_filter", "variable": var, "value": str(rhs)}
-
-        if "CONTAINS" in lhs_name.upper():
-            arg = lhs.get("arg") if isinstance(lhs, CompValue) else None
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-            return {"type": "string_filter", "variable": var,
-                    "operator": "contains", "value": str(rhs), "value_type": "string"}
-
-        if isinstance(rhs, Literal):
-            rhs_dt  = str(getattr(rhs, "datatype", "") or "")
-            rhs_val = str(rhs)
-            var     = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
-
-            is_date = ("date" in rhs_dt.lower() or
-                       bool(re.match(r'\d{4}-\d{2}-\d{2}', rhs_val)))
-            if is_date:
-                return {"type": "date_filter", "variable": var,
-                        "operator": op_map.get(op, op),
-                        "value": rhs_val, "value_type": "date"}
-            try:
-                float(rhs_val)
-                return {"type": "numeric_filter", "variable": var,
-                        "operator": op_map.get(op, op),
-                        "value": rhs_val, "value_type": "number"}
-            except (ValueError, TypeError):
-                pass
-            return {"type": "string_filter", "variable": var,
-                    "operator": op_map.get(op, op),
-                    "value": rhs_val, "value_type": "string"}
-
-        if isinstance(rhs, URIRef):
-            var = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
-            return {"type": "string_filter", "variable": var,
-                    "operator": op_map.get(op, op),
-                    "value": local_name(str(rhs)), "value_type": "uri"}
+        result = _parse_relational(expr)
+        if result is not None:
+            return result
 
     if "Builtin_REGEX" in name or name == "Function_REGEX":
-
-        text    = _cv_get(expr, "text", "arg")
-        pattern = _cv_get(expr, "pattern", "other")
-        var = f"?{str(text)}" if isinstance(text, Variable) else "?value"
-        return {"type": "regex_filter", "variable": var,
-                "pattern": str(pattern).strip('"').split("^^")[0] if pattern else "",
-                "value_type": "string"}
+        return _parse_regex(expr)
 
     if "Builtin_CONTAINS" in name:
-
-        arg = _cv_get(expr, "arg1", "arg")
-        val = _cv_get(expr, "arg2", "other", "pattern")
-
-        arg_name = getattr(arg, "name", "") or ""
-        if any(fn in arg_name.upper() for fn in ("YEAR", "MONTH", "DAY")):
-            inner_arg = _cv_get(arg, "arg") if isinstance(arg, CompValue) else None
-            date_var  = f"?{str(inner_arg)}" if isinstance(inner_arg, Variable) else "?date"
-            val_str   = str(val).strip("'\"").split("^^")[0] if val else ""
-            val_type  = "year" if "YEAR" in arg_name.upper() else "date"
-
-            fn_name = "YEAR" if "YEAR" in arg_name.upper() else ("MONTH" if "MONTH" in arg_name.upper() else "DAY")
-            return {"type": "date_filter", "variable": date_var,
-                    "operator": "equals", "value": val_str, "value_type": val_type,
-                    "apply_fn": fn_name}
-
-        if isinstance(arg, CompValue):
-            inner = _cv_get(arg, "arg", "arg1")
-            var   = f"?{str(inner)}" if isinstance(inner, Variable) else "?value"
-        else:
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-        return {"type": "string_filter", "variable": var,
-                "operator": "contains",
-                "value": str(val).strip("'\"").split("^^")[0] if val else "",
-                "value_type": "string"}
+        return _parse_contains(expr)
 
     if "Builtin_STRSTARTS" in name:
-        arg = _cv_get(expr, "arg1", "arg")
-        val = _cv_get(expr, "arg2", "other")
-
-        if isinstance(arg, CompValue):
-            inner = _cv_get(arg, "arg", "arg1")
-            var   = f"?{str(inner)}" if isinstance(inner, Variable) else "?value"
-        else:
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-        return {"type": "string_filter", "variable": var,
-                "operator": "starts_with",
-                "value": str(val).strip("'\"").split("^^")[0] if val else "",
-                "value_type": "string"}
+        return _parse_str_op(expr, "starts_with")
 
     if "Builtin_STRENDS" in name:
-        arg = _cv_get(expr, "arg1", "arg")
-        val = _cv_get(expr, "arg2", "other")
-
-        if isinstance(arg, CompValue):
-            inner = _cv_get(arg, "arg", "arg1")
-            var   = f"?{str(inner)}" if isinstance(inner, Variable) else "?value"
-        else:
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-        return {"type": "string_filter", "variable": var,
-                "operator": "ends_with",
-                "value": str(val).strip("'\"").split("^^")[0] if val else "",
-                "value_type": "string"}
+        return _parse_str_op(expr, "ends_with")
 
     if name in ("ConditionalAndExpression", "ConditionalOrExpression"):
-
-        raw_expr = expr.get("expr", [])
-        if raw_expr is None:
-            raw_expr = []
-        parts = list(raw_expr) if isinstance(raw_expr, list) else [raw_expr]
-
-        other = expr.get("other")
-        if other is not None:
-            parts = parts + (list(other) if isinstance(other, list) else [other])
-        results = [parse_filter_expr(p) for p in parts if p is not None]
-        results = [r for r in results if r and r.get("type") != "unknown"]
-        if len(results) == 0: return {"type": "unknown", "raw": str(expr)}
-        if len(results) == 1: return results[0]
-        return {"type": "compound",
-                "logic": "AND" if "And" in name else "OR",
-                "parts": results}
+        return _parse_logical_op(expr, name)
 
     if name in ("RelationalExpression_IN", "InExpression"):
-        lhs  = _cv_get(expr, "expr", "op1")
-        vals = expr.get("other") or []
-        var  = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
-        val_list = [str(v) for v in (vals if isinstance(vals, list) else [vals])]
-        return {"type": "in_filter", "variable": var, "values": val_list}
+        return _parse_in(expr)
 
     return {"type": "unknown", "raw": str(expr)}
 
@@ -410,6 +452,40 @@ def has_union(alg):
         if node.name == "Union": found[0] = True
     walk(alg, visitor)
     return found[0]
+
+def _union_branch_content(node):
+    """Collect (triples, raw_filter_exprs) from one UNION branch node."""
+    triples      = []
+    filter_exprs = []
+    seen_ids     = set()
+
+    def bgp_v(n):
+        if n.name == "BGP":
+            triples.extend(n.get("triples", []))
+
+    def filter_v(n):
+        if n.name == "Filter":
+            expr = n.get("expr")
+            if expr is not None and id(expr) not in seen_ids:
+                if "__agg_" not in str(expr):
+                    seen_ids.add(id(expr))
+                    filter_exprs.append(expr)
+
+    walk(node, bgp_v)
+    walk(node, filter_v)
+    return triples, filter_exprs
+
+
+def _flatten_union_branches(node, out):
+    """Recursively collect leaf branches; do not recurse into nested Unions."""
+    if isinstance(node, CompValue) and node.name == "Union":
+        p1 = node.get("p1")
+        p2 = node.get("p2")
+        if p1: _flatten_union_branches(p1, out)
+        if p2: _flatten_union_branches(p2, out)
+    elif node is not None:
+        out.append(_union_branch_content(node))
+
 
 def collect_union_branches(alg):
     """
@@ -422,45 +498,13 @@ def collect_union_branches(alg):
         list of (branch_triples: list, branch_filter_exprs: list)
         one entry per leaf branch, in left-to-right textual order.
     """
-    def _branch_content(node):
-        """Collect (triples, raw_filter_exprs) from one branch node."""
-        triples      = []
-        filter_exprs = []
-        seen_ids     = set()
-
-        def bgp_v(n):
-            if n.name == "BGP":
-                triples.extend(n.get("triples", []))
-
-        def filter_v(n):
-            if n.name == "Filter":
-                expr = n.get("expr")
-                if expr is not None and id(expr) not in seen_ids:
-                    if "__agg_" not in str(expr):
-                        seen_ids.add(id(expr))
-                        filter_exprs.append(expr)
-
-        walk(node, bgp_v)
-        walk(node, filter_v)
-        return triples, filter_exprs
-
-    def _flatten(node, out):
-        """Recursively collect leaf branches; do not recurse into nested Unions."""
-        if isinstance(node, CompValue) and node.name == "Union":
-            p1 = node.get("p1")
-            p2 = node.get("p2")
-            if p1: _flatten(p1, out)
-            if p2: _flatten(p2, out)
-        elif node is not None:
-            out.append(_branch_content(node))
-
     branches  = []
     found_top = [False]
 
     def top_visitor(node):
         if node.name == "Union" and not found_top[0]:
             found_top[0] = True
-            _flatten(node, branches)
+            _flatten_union_branches(node, branches)
 
     walk(alg, top_visitor)
     return branches
@@ -678,6 +722,116 @@ def extract_agg_info_from_algebra(inner_alg, agg_alias=None):
     walk(inner_alg, visitor)
     return aggs
 
+def _extract_bgp_steps(inner, inner_next):
+    """Build BGP-derived traversal steps for an inner subquery."""
+    bgps, _opts, _inner_minus = collect_bgp_triples(inner)
+    steps = []
+    for s, p, o in bgps:
+        if is_entity_uri(s) and isinstance(o, Variable):
+            steps.append({
+                "step": inner_next(), "action": "find_object",
+                "property": local_name(str(p)),
+                "subject_variable": safe_var(str(s)),
+                "output_variable": f"?{str(o)}",
+                "semantic_type": "PROPERTY"
+            })
+        elif isinstance(s, Variable) and is_entity_uri(o):
+            steps.append({
+                "step": inner_next(), "action": "find_subjects",
+                "property": local_name(str(p)),
+                "object_variable": safe_var(str(o)),
+                "output_variable": f"?{str(s)}",
+                "semantic_type": "PROPERTY"
+            })
+        elif isinstance(s, Variable) and isinstance(o, Variable):
+            steps.append({
+                "step": inner_next(), "action": "find_object",
+                "property": local_name(str(p)),
+                "subject_variable": f"?{str(s)}",
+                "output_variable": f"?{str(o)}",
+                "semantic_type": "PROPERTY"
+            })
+    return steps
+
+
+def _extract_inner_group_vars(inner):
+    """Collect GROUP BY variables from an inner subquery algebra."""
+    inner_group_vars = []
+    def _find_group(n):
+        if isinstance(n, CompValue) and n.name == "Group":
+            for v in (n.get("expr") or []):
+                if isinstance(v, Variable):
+                    inner_group_vars.append(str(v))
+        if isinstance(n, CompValue):
+            for val in n.values(): _find_group(val)
+        elif isinstance(n, list):
+            for item in n: _find_group(item)
+    _find_group(inner)
+    return inner_group_vars
+
+
+def _extract_inner_agg_alias(inner):
+    """Collect aggregate alias mapping (internal var -> user alias)."""
+    agg_alias = {}
+    def _find_extend(n):
+        if isinstance(n, CompValue) and n.name == "Extend":
+            var  = n.get("var")
+            expr = n.get("expr")
+            if isinstance(var, Variable) and isinstance(expr, Variable):
+                agg_alias[str(expr)] = str(var)
+        if isinstance(n, CompValue):
+            for val in n.values(): _find_extend(val)
+        elif isinstance(n, list):
+            for item in n: _find_extend(item)
+    _find_extend(inner)
+    return agg_alias
+
+
+def _build_subquery_steps(inner):
+    """Build the full ordered list of steps for one inner subquery."""
+    inner_num = [0]
+    def inner_next():
+        inner_num[0] += 1
+        return inner_num[0]
+
+    inner_order = extract_order_limit(inner)
+    inner_steps = _extract_bgp_steps(inner, inner_next)
+
+    inner_group_vars = _extract_inner_group_vars(inner)
+    agg_alias        = _extract_inner_agg_alias(inner)
+
+    inner_gb   = {"has_group_by": bool(inner_group_vars),
+                  "group_vars": inner_group_vars}
+    inner_aggs = extract_agg_info_from_algebra(inner, agg_alias)
+
+    if inner_gb["has_group_by"]:
+        inner_steps.append({
+            "step": inner_next(), "action": "group_by",
+            "description": f"group by {', '.join('?' + v for v in inner_gb['group_vars'])}",
+            "group_variables": [f"?{v}" for v in inner_gb["group_vars"]],
+            "semantic_type": "MODIFIER"
+        })
+
+    for agg in inner_aggs:
+        inner_steps.append({
+            "step": inner_next(), "action": "aggregate",
+            "description": f"apply {agg['function']} over {agg['target']}",
+            "function": agg["function"],
+            "target_variable": agg["target"],
+            "output_variable": agg["out_var"],
+            "semantic_type": "AGGREGATION"
+        })
+
+    if inner_order["has_limit"]:
+        inner_steps.append({
+            "step": inner_next(), "action": "limit",
+            "n": inner_order["limit_value"],
+            "semantic_type": "MODIFIER"
+        })
+
+    return inner_steps
+
+
 def extract_subquery_plan(alg, question="", owl=None):
     """
     Walk algebra looking for ToMultiSet nodes (inner SELECT subqueries).
@@ -689,97 +843,8 @@ def extract_subquery_plan(alg, question="", owl=None):
         if node.name == "ToMultiSet":
             inner = node.get("p")
             if inner:
-
                 try:
-                    inner_steps = []
-                    inner_num   = [0]
-                    def inner_next():
-                        inner_num[0] += 1
-                        return inner_num[0]
-
-                    bgps, opts, _inner_minus = collect_bgp_triples(inner)
-                    inner_order = extract_order_limit(inner)
-
-                    for s, p, o in bgps:
-                        if is_entity_uri(s) and isinstance(o, Variable):
-                            inner_steps.append({
-                                "step": inner_next(), "action": "find_object",
-                                "property": local_name(str(p)),
-                                "subject_variable": safe_var(str(s)),
-                                "output_variable": f"?{str(o)}",
-                                "semantic_type": "PROPERTY"
-                            })
-                        elif isinstance(s, Variable) and is_entity_uri(o):
-                            inner_steps.append({
-                                "step": inner_next(), "action": "find_subjects",
-                                "property": local_name(str(p)),
-                                "object_variable": safe_var(str(o)),
-                                "output_variable": f"?{str(s)}",
-                                "semantic_type": "PROPERTY"
-                            })
-                        elif isinstance(s, Variable) and isinstance(o, Variable):
-                            inner_steps.append({
-                                "step": inner_next(), "action": "find_object",
-                                "property": local_name(str(p)),
-                                "subject_variable": f"?{str(s)}",
-                                "output_variable": f"?{str(o)}",
-                                "semantic_type": "PROPERTY"
-                            })
-
-                    inner_group_vars = []
-                    def _find_group(n):
-                        if isinstance(n, CompValue) and n.name == "Group":
-                            for v in (n.get("expr") or []):
-                                if isinstance(v, Variable):
-                                    inner_group_vars.append(str(v))
-                        if isinstance(n, CompValue):
-                            for val in n.values(): _find_group(val)
-                        elif isinstance(n, list):
-                            for item in n: _find_group(item)
-                    _find_group(inner)
-
-                    _agg_alias = {}
-                    def _find_extend(n):
-                        if isinstance(n, CompValue) and n.name == "Extend":
-                            var  = n.get("var")
-                            expr = n.get("expr")
-                            if isinstance(var, Variable) and isinstance(expr, Variable):
-                                _agg_alias[str(expr)] = str(var)
-                        if isinstance(n, CompValue):
-                            for val in n.values(): _find_extend(val)
-                        elif isinstance(n, list):
-                            for item in n: _find_extend(item)
-                    _find_extend(inner)
-
-                    inner_gb = {"has_group_by": bool(inner_group_vars),
-                                "group_vars": inner_group_vars}
-                    inner_aggs = extract_agg_info_from_algebra(inner, _agg_alias)
-
-                    if inner_gb["has_group_by"]:
-                        inner_steps.append({
-                            "step": inner_next(), "action": "group_by",
-                            "description": f"group by {', '.join('?' + v for v in inner_gb['group_vars'])}",
-                            "group_variables": [f"?{v}" for v in inner_gb["group_vars"]],
-                            "semantic_type": "MODIFIER"
-                        })
-
-                    for agg in inner_aggs:
-                        inner_steps.append({
-                            "step": inner_next(), "action": "aggregate",
-                            "description": f"apply {agg['function']} over {agg['target']}",
-                            "function": agg["function"],
-                            "target_variable": agg["target"],
-                            "output_variable": agg["out_var"],
-                            "semantic_type": "AGGREGATION"
-                        })
-
-                    if inner_order["has_limit"]:
-                        inner_steps.append({
-                            "step": inner_next(), "action": "limit",
-                            "n": inner_order["limit_value"],
-                            "semantic_type": "MODIFIER"
-                        })
-
+                    inner_steps = _build_subquery_steps(inner)
                     subqueries.append({"steps": inner_steps})
                 except Exception as e:
                     import warnings
@@ -787,121 +852,135 @@ def extract_subquery_plan(alg, question="", owl=None):
 
     walk(alg, visitor)
     return subqueries
-def reorder_steps(steps):
-    def get_weight(action):
+_REORDER_HOP_ACTIONS = {
+    "find_by_type",
+    "find_object", "find_subjects", "property_path",
+    "find_statement", "filter_statement",
+    "find_qualifier", "optional_find", "left_join", "optional_expand"
+}
 
-        if action == "seed_values":                                         return 0
-        if action in ("find_entity", "subquery"):                           return 1
 
-        if action in ("find_by_type", "find_object", "find_subjects",
-                      "find_statement", "filter_statement",
-                      "property_path", "verify_fact", "find_qualifier",
-                      "optional_find", "left_join", "optional_expand"):     return 4
-        if action == "union":                                               return 4.5
-        if action in ("filter_type", "filter", "exists",
-                      "exclude", "bind"):                                   return 5
+def _step_weight(action):
+    """Return the coarse phase weight used to order plan steps."""
+    if action == "seed_values":                                         return 0
+    if action in ("find_entity", "subquery"):                           return 1
 
-        if action == "group_by":                                            return 5.5
-        if action == "aggregate":                                           return 6
+    if action in ("find_by_type", "find_object", "find_subjects",
+                  "find_statement", "filter_statement",
+                  "property_path", "verify_fact", "find_qualifier",
+                  "optional_find", "left_join", "optional_expand"):     return 4
+    if action == "union":                                               return 4.5
+    if action in ("filter_type", "filter", "exists",
+                  "exclude", "bind"):                                   return 5
 
-        if action == "having_filter":                                       return 6.5
-        if action == "sort":                                                return 7
-        if action in ("limit", "sort_and_limit"):                           return 8
-        if action == "distinct":                                            return 7.5
-        return 10
+    if action == "group_by":                                            return 5.5
+    if action == "aggregate":                                           return 6
 
-    sorted_steps = sorted(steps, key=lambda s: get_weight(s.get("action", "")))
+    if action == "having_filter":                                       return 6.5
+    if action == "sort":                                                return 7
+    if action in ("limit", "sort_and_limit"):                           return 8
+    if action == "distinct":                                            return 7.5
+    return 10
 
-    def _topo_resolve(steps):
 
-        HOP_ACTIONS = {
-            "find_by_type",
-            "find_object", "find_subjects", "property_path",
-            "find_statement", "filter_statement",
-            "find_qualifier", "optional_find", "left_join", "optional_expand"
-        }
+def _hop_step_priority(step):
+    """Stable ordering hint for hop steps within the topological resolver."""
+    action = step.get("action")
 
-        pre   = [s for s in steps if get_weight(s.get("action","")) <  4]
-        hops  = [s for s in steps if s.get("action") in HOP_ACTIONS]
-        post  = [s for s in steps if get_weight(s.get("action","")) >  4]
+    if action == "find_entity":
+        return 0
 
-        if len(hops) <= 1:
-            return steps
+    if action == "find_subjects" or action == "find_object":
+        if not step.get("is_qualifier"):
+            return 1
 
-        bound = set()
-        for s in pre:
-            v = s.get("output_variable")
-            if v: bound.add(v)
+    if action == "find_statement":
+        return 2
 
-        _hop_inputs  = set()
-        _hop_outputs = set()
-        for s in hops:
-            inp = (s.get("subject_variable") or s.get("object_variable")
-                   or s.get("filter_variable"))
-            if inp: _hop_inputs.add(inp)
-            out = s.get("output_variable")
-            if out: _hop_outputs.add(out)
+    if action == "filter_statement":
+        return 3
 
-        for v in _hop_inputs:
-            if v not in _hop_outputs and v not in bound:
-                bound.add(v)
+    if step.get("is_qualifier"):
+        return 4
 
-        ordered = []
-        remaining = list(hops)
-        max_iter = len(hops) ** 2 + 1
-        iters = 0
-        while remaining and iters < max_iter:
-            iters += 1
-            progress = False
+    if action == "filter":
+        return 5
 
-            def step_priority(step):
-                action = step.get("action")
+    return 6
 
-                if action == "find_entity":
-                    return 0
 
-                if action == "find_subjects" or action == "find_object":
-                    if not step.get("is_qualifier"):
-                        return 1
+def _seed_bound_vars(pre, hops):
+    """Compute the initial set of bound variables for topological resolution."""
+    bound = set()
+    for s in pre:
+        v = s.get("output_variable")
+        if v: bound.add(v)
 
-                if action == "find_statement":
-                    return 2
+    hop_inputs  = set()
+    hop_outputs = set()
+    for s in hops:
+        inp = (s.get("subject_variable") or s.get("object_variable")
+               or s.get("filter_variable"))
+        if inp: hop_inputs.add(inp)
+        out = s.get("output_variable")
+        if out: hop_outputs.add(out)
 
-                if action == "filter_statement":
-                    return 3
+    for v in hop_inputs:
+        if v not in hop_outputs and v not in bound:
+            bound.add(v)
 
-                if step.get("is_qualifier"):
-                    return 4
+    return bound
 
-                if action == "filter":
-                    return 5
 
-                return 6
-            remaining.sort(key=step_priority)
-            for s in list(remaining):
+def _order_hops(hops, bound):
+    """Greedily order hop steps so each step's inputs are already bound."""
+    ordered = []
+    remaining = list(hops)
+    max_iter = len(hops) ** 2 + 1
+    iters = 0
+    while remaining and iters < max_iter:
+        iters += 1
+        progress = False
 
-                inputs = [
+        remaining.sort(key=_hop_step_priority)
+        for s in list(remaining):
+            inputs = [
                 s.get("subject_variable"),
                 s.get("object_variable"),
                 s.get("filter_variable")
-                     ]
+            ]
+            inputs = [v for v in inputs if v is not None]
+            if all(v in bound for v in inputs) or not inputs:
+                ordered.append(s)
+                remaining.remove(s)
+                out = s.get("output_variable")
+                if out: bound.add(out)
+                progress = True
+        if not progress:
+            ordered.extend(remaining)
+            break
 
-                inputs = [v for v in inputs if v is not None]
-                if all(v in bound for v in inputs) or not inputs:
+    return ordered
 
-                    ordered.append(s)
-                    remaining.remove(s)
-                    out = s.get("output_variable")
-                    if out: bound.add(out)
-                    progress = True
-            if not progress:
 
-                ordered.extend(remaining)
-                break
+def _topo_resolve_steps(steps):
+    """Resolve hop ordering by variable dependencies, keeping pre/post fixed."""
+    pre   = [s for s in steps if _step_weight(s.get("action", "")) <  4]
+    hops  = [s for s in steps if s.get("action") in _REORDER_HOP_ACTIONS]
+    post  = [s for s in steps if _step_weight(s.get("action", "")) >  4]
 
-        return pre + ordered + post
+    if len(hops) <= 1:
+        return steps
 
-    sorted_steps = _topo_resolve(sorted_steps)
+    bound = _seed_bound_vars(pre, hops)
+    ordered = _order_hops(hops, bound)
+
+    return pre + ordered + post
+
+
+def reorder_steps(steps):
+    sorted_steps = sorted(steps, key=lambda s: _step_weight(s.get("action", "")))
+    sorted_steps = _topo_resolve_steps(sorted_steps)
 
     for i, s in enumerate(sorted_steps):
         s["step"] = i + 1
