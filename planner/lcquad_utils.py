@@ -1003,62 +1003,67 @@ def extract_lcquad2(entry):
     uid      = entry.get("uid", "")
     return uid, question, sparql
 
-def normalize_lcquad_query(query):
+_LCQUAD_URI_TO_PREFIX = [
+    ("http://dbpedia.org/resource/",                    "dbr:"),
+    ("http://dbpedia.org/ontology/",                    "dbo:"),
+    ("http://dbpedia.org/property/",                    "dbp:"),
+    ("http://wikidata.dbpedia.org/resource/",           "dbr:"),
+    ("http://www.wikidata.org/entity/",                 "wd:"),
+    ("http://www.w3.org/1999/02/22-rdf-syntax-ns#",     "rdf:"),
+    ("http://www.w3.org/2000/01/rdf-schema#",           "rdfs:"),
+    ("http://www.w3.org/2001/XMLSchema#",               "xsd:"),
+    ("http://xmlns.com/foaf/0.1/",                      "foaf:"),
+    ("http://purl.org/dc/terms/",                       "dct:"),
 
-    query = query.replace('\\"', '"').replace("\\'", "'")
+    ("http://www.wikidata.org/prop/statement/",         "ps:"),
+    ("http://www.wikidata.org/prop/qualifier/",         "pq:"),
+    ("http://www.wikidata.org/prop/direct/",            "wdt:"),
+    ("http://www.wikidata.org/prop/",                   "p:"),
+]
 
-    URI_TO_PREFIX = [
-        ("http://dbpedia.org/resource/",                    "dbr:"),
-        ("http://dbpedia.org/ontology/",                    "dbo:"),
-        ("http://dbpedia.org/property/",                    "dbp:"),
-        ("http://wikidata.dbpedia.org/resource/",           "dbr:"),
-        ("http://www.wikidata.org/entity/",                 "wd:"),
-        ("http://www.w3.org/1999/02/22-rdf-syntax-ns#",     "rdf:"),
-        ("http://www.w3.org/2000/01/rdf-schema#",           "rdfs:"),
-        ("http://www.w3.org/2001/XMLSchema#",               "xsd:"),
-        ("http://xmlns.com/foaf/0.1/",                      "foaf:"),
-        ("http://purl.org/dc/terms/",                       "dct:"),
+_LCQUAD_SUBJ = r'(?:\?\w+|<[^>]+>|\w[\w.-]*:\w[\w.-]*)'
+_LCQUAD_OBJ  = r'(?:\?\w+|<[^>]+>|\w[\w-]*:\w+)'
 
-        ("http://www.wikidata.org/prop/statement/",         "ps:"),
-        ("http://www.wikidata.org/prop/qualifier/",         "pq:"),
-        ("http://www.wikidata.org/prop/direct/",            "wdt:"),
-        ("http://www.wikidata.org/prop/",                   "p:"),
-    ]
 
+def _normalize_uris(query):
+    """Replace full URIs with their compact prefixed forms."""
     def replace_uri(match, prefix):
         local = match.group(1)
-
         if re.match(r'^[\w]+$', local):
             return prefix + local
         return match.group(0)
 
-    for uri, prefix in URI_TO_PREFIX:
+    for uri, prefix in _LCQUAD_URI_TO_PREFIX:
         query = re.sub(
             r"<" + re.escape(uri) + r"([^>]+)>",
             lambda m, p=prefix: replace_uri(m, p),
             query
         )
+    return query
 
-    _SUBJ = r'(?:\?\w+|<[^>]+>|\w[\w.-]*:\w[\w.-]*)'
 
-    _OBJ  = r'(?:\?\w+|<[^>]+>|\w[\w-]*:\w+)'
+def _normalize_type_predicates(query):
+    """Rewrite instance-of predicates (P31 / instanceOf) to rdf:type."""
     query = re.sub(
-        rf'({_SUBJ})\s+wdt:P31\s+({_OBJ})',
+        rf'({_LCQUAD_SUBJ})\s+wdt:P31\s+({_LCQUAD_OBJ})',
         r'\1 rdf:type \2',
         query
     )
     query = re.sub(
-        rf'({_SUBJ})\s+wd:P31\s+({_OBJ})',
+        rf'({_LCQUAD_SUBJ})\s+wd:P31\s+({_LCQUAD_OBJ})',
         r'\1 rdf:type \2',
         query
     )
-
     query = re.sub(
-        rf'({_SUBJ})\s+dbo:instanceOf\s+({_OBJ})',
+        rf'({_LCQUAD_SUBJ})\s+dbo:instanceOf\s+({_LCQUAD_OBJ})',
         r'\1 rdf:type \2',
         query
     )
+    return query
 
+
+def _normalize_select_projection(query):
+    """Normalize COALESCE/IF/COUNT projections in the SELECT clause."""
     query = re.sub(
         r'SELECT\s+COALESCE\s*\(([^)]+)\)',
         lambda m: 'SELECT ' + (re.findall(r'\?\w+', m.group(1)) or ['?x'])[0],
@@ -1084,80 +1089,97 @@ def normalize_lcquad_query(query):
     query = re.sub(
         r'SELECT\s+COUNT\s*\(\s*\*\s*\)(?!\s+AS)',
         r'SELECT (COUNT(*) AS ?count)', query, flags=re.IGNORECASE)
+    return query
 
-    _stripped_filter_bodies: list = []
 
-    def _strip_bad_filters(q):
-
-        out   = []
-        i     = 0
-        while i < len(q):
-            m = re.search(r'(?i)FILTER\s*\(', q[i:])
-            if not m:
-                out.append(q[i:])
-                break
-            start = i + m.start()
-            paren_start = i + m.end() - 1
-            depth  = 1
-            j      = paren_start + 1
-            while j < len(q) and depth > 0:
-                if   q[j] == '(': depth += 1
-                elif q[j] == ')': depth -= 1
-                j += 1
-            filter_body = q[paren_start+1 : j-1]
-            is_bad = (
-                '\\' in filter_body or
-                '{' in filter_body or
-                re.search(r'=\s*[a-zA-Z]\d{4,}', filter_body)
-            )
-            if is_bad:
-                out.append(q[i:start])
-                _stripped_filter_bodies.append(filter_body)
-                i = j
-            else:
-                out.append(q[i:start + len(m.group())])
-                i = paren_start + 1
-        return ''.join(out)
-
-    query = _strip_bad_filters(query)
-
-    def _strip_service_blocks(q):
-        """Remove SERVICE <uri> { ... } blocks, handling nested braces."""
-        result = []
-        i = 0
-        while i < len(q):
-            m = re.search(r'SERVICE\s+\S+\s*\{', q[i:], re.IGNORECASE)
-            if not m:
-                result.append(q[i:])
-                break
-            result.append(q[i : i + m.start()])
-            depth = 1
-            j = i + m.end()
-            while j < len(q) and depth > 0:
-                if   q[j] == '{': depth += 1
-                elif q[j] == '}': depth -= 1
-                j += 1
+def _strip_bad_filters(query):
+    """Remove malformed FILTER(...) clauses, returning (clean_query, stripped_bodies)."""
+    stripped = []
+    out   = []
+    i     = 0
+    while i < len(query):
+        m = re.search(r'(?i)FILTER\s*\(', query[i:])
+        if not m:
+            out.append(query[i:])
+            break
+        start = i + m.start()
+        paren_start = i + m.end() - 1
+        depth  = 1
+        j      = paren_start + 1
+        while j < len(query) and depth > 0:
+            if   query[j] == '(': depth += 1
+            elif query[j] == ')': depth -= 1
+            j += 1
+        filter_body = query[paren_start+1 : j-1]
+        is_bad = (
+            '\\' in filter_body or
+            '{' in filter_body or
+            re.search(r'=\s*[a-zA-Z]\d{4,}', filter_body)
+        )
+        if is_bad:
+            out.append(query[i:start])
+            stripped.append(filter_body)
             i = j
-        return ''.join(result)
+        else:
+            out.append(query[i:start + len(m.group())])
+            i = paren_start + 1
+    return ''.join(out), stripped
 
-    _had_wikibase_service = bool(
+
+def _strip_service_blocks(query):
+    """Remove SERVICE <uri> { ... } blocks, handling nested braces."""
+    result = []
+    i = 0
+    while i < len(query):
+        m = re.search(r'SERVICE\s+\S+\s*\{', query[i:], re.IGNORECASE)
+        if not m:
+            result.append(query[i:])
+            break
+        result.append(query[i : i + m.start()])
+        depth = 1
+        j = i + m.end()
+        while j < len(query) and depth > 0:
+            if   query[j] == '{': depth += 1
+            elif query[j] == '}': depth -= 1
+            j += 1
+        i = j
+    return ''.join(result)
+
+
+def _rewrite_label_vars(query, had_wikibase_service):
+    """Strip the 'Label' suffix from SELECT vars when wikibase label service was used."""
+    if not had_wikibase_service:
+        return query
+    def _replace_sel(m):
+        return re.sub(r'\?([A-Za-z_]\w*)Label\b', r'?\1', m.group(0))
+    return re.sub(r'SELECT\s+.*?WHERE', _replace_sel, query,
+                  count=1, flags=re.IGNORECASE | re.DOTALL)
+
+
+def _cleanup_whitespace(query):
+    """Collapse trailing dots and redundant whitespace."""
+    query = re.sub(r"\.\s*}", " }", query)
+    query = re.sub(r"\s+", " ", query).strip()
+    return query
+
+
+def normalize_lcquad_query(query):
+    query = query.replace('\\"', '"').replace("\\'", "'")
+
+    query = _normalize_uris(query)
+    query = _normalize_type_predicates(query)
+    query = _normalize_select_projection(query)
+
+    query, stripped_filter_bodies = _strip_bad_filters(query)
+
+    had_wikibase_service = bool(
         re.search(r'SERVICE\s+wikibase:', query, re.IGNORECASE))
 
     query = _strip_service_blocks(query)
-    def _rewrite_label_vars(q):
-        if not _had_wikibase_service:
-            return q
-        def _replace_sel(m):
-            return re.sub(r'\?([A-Za-z_]\w*)Label\b', r'?\1', m.group(0))
-        return re.sub(r'SELECT\s+.*?WHERE', _replace_sel, q,
-                      count=1, flags=re.IGNORECASE | re.DOTALL)
+    query = _rewrite_label_vars(query, had_wikibase_service)
+    query = _cleanup_whitespace(query)
 
-    query = _rewrite_label_vars(query)
-
-    query = re.sub(r"\.\s*}", " }", query)
-    query = re.sub(r"\s+", " ", query).strip()
-
-    return query, _stripped_filter_bodies
+    return query, stripped_filter_bodies
 
 PREFIXES = """
 PREFIX dbo:  <http://dbpedia.org/ontology/>
