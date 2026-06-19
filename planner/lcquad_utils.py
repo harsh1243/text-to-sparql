@@ -263,6 +263,148 @@ def collect_filters(alg):
     walk(alg, visitor)
     return filters
 
+_REL_OP_MAP = {"=": "equals", "!=": "not_equals", ">": "greater_than",
+               "<": "less_than", ">=": "gte", "<=": "lte"}
+
+
+def _var_or_default(node, default):
+    """Return a ?var name from a Variable node, else the given default."""
+    return f"?{str(node)}" if isinstance(node, Variable) else default
+
+
+def _strip_value(val):
+    """Normalize a literal-ish value: strip quotes and the ^^datatype suffix."""
+    return str(val).strip("'\"").split("^^")[0] if val else ""
+
+
+def _parse_relational_expr(expr):
+    op       = str(expr.get("op", ""))
+    lhs      = expr.get("expr")
+    rhs      = expr.get("other")
+    lhs_name = getattr(lhs, "name", "") or ""
+
+    if "YEAR" in lhs_name.upper():
+        arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
+        var = _var_or_default(arg, "?date")
+        return {"type": "date_filter", "variable": var,
+                "operator": _REL_OP_MAP.get(op, op),
+                "value": str(rhs), "value_type": "year",
+                "apply_fn": "YEAR"}
+
+    if "LANG" in lhs_name.upper():
+        arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
+        var = _var_or_default(arg, "?label")
+        return {"type": "lang_filter", "variable": var, "value": str(rhs)}
+
+    if "CONTAINS" in lhs_name.upper():
+        arg = lhs.get("arg") if isinstance(lhs, CompValue) else None
+        var = _var_or_default(arg, "?value")
+        return {"type": "string_filter", "variable": var,
+                "operator": "contains", "value": str(rhs), "value_type": "string"}
+
+    if isinstance(rhs, Literal):
+        rhs_dt  = str(getattr(rhs, "datatype", "") or "")
+        rhs_val = str(rhs)
+        var     = _var_or_default(lhs, "?value")
+
+        is_date = ("date" in rhs_dt.lower() or
+                   bool(re.match(r'\d{4}-\d{2}-\d{2}', rhs_val)))
+        if is_date:
+            return {"type": "date_filter", "variable": var,
+                    "operator": _REL_OP_MAP.get(op, op),
+                    "value": rhs_val, "value_type": "date"}
+        try:
+            float(rhs_val)
+            return {"type": "numeric_filter", "variable": var,
+                    "operator": _REL_OP_MAP.get(op, op),
+                    "value": rhs_val, "value_type": "number"}
+        except (ValueError, TypeError):
+            pass
+        return {"type": "string_filter", "variable": var,
+                "operator": _REL_OP_MAP.get(op, op),
+                "value": rhs_val, "value_type": "string"}
+
+    if isinstance(rhs, URIRef):
+        var = _var_or_default(lhs, "?value")
+        return {"type": "string_filter", "variable": var,
+                "operator": _REL_OP_MAP.get(op, op),
+                "value": local_name(str(rhs)), "value_type": "uri"}
+
+    return None
+
+
+def _parse_regex_expr(expr):
+    text    = _cv_get(expr, "text", "arg")
+    pattern = _cv_get(expr, "pattern", "other")
+    var = _var_or_default(text, "?value")
+    return {"type": "regex_filter", "variable": var,
+            "pattern": str(pattern).strip('"').split("^^")[0] if pattern else "",
+            "value_type": "string"}
+
+
+def _resolve_string_var(arg):
+    """Resolve the target variable for a string builtin argument."""
+    if isinstance(arg, CompValue):
+        inner = _cv_get(arg, "arg", "arg1")
+        return _var_or_default(inner, "?value")
+    return _var_or_default(arg, "?value")
+
+
+def _parse_contains_expr(expr):
+    arg = _cv_get(expr, "arg1", "arg")
+    val = _cv_get(expr, "arg2", "other", "pattern")
+
+    arg_name = getattr(arg, "name", "") or ""
+    if any(fn in arg_name.upper() for fn in ("YEAR", "MONTH", "DAY")):
+        inner_arg = _cv_get(arg, "arg") if isinstance(arg, CompValue) else None
+        date_var  = _var_or_default(inner_arg, "?date")
+        val_str   = _strip_value(val)
+        val_type  = "year" if "YEAR" in arg_name.upper() else "date"
+        fn_name   = ("YEAR" if "YEAR" in arg_name.upper()
+                     else ("MONTH" if "MONTH" in arg_name.upper() else "DAY"))
+        return {"type": "date_filter", "variable": date_var,
+                "operator": "equals", "value": val_str, "value_type": val_type,
+                "apply_fn": fn_name}
+
+    return {"type": "string_filter", "variable": _resolve_string_var(arg),
+            "operator": "contains", "value": _strip_value(val),
+            "value_type": "string"}
+
+
+def _parse_string_op_expr(expr, operator):
+    arg = _cv_get(expr, "arg1", "arg")
+    val = _cv_get(expr, "arg2", "other")
+    return {"type": "string_filter", "variable": _resolve_string_var(arg),
+            "operator": operator, "value": _strip_value(val),
+            "value_type": "string"}
+
+
+def _parse_conditional_expr(expr, name):
+    raw_expr = expr.get("expr", [])
+    if raw_expr is None:
+        raw_expr = []
+    parts = list(raw_expr) if isinstance(raw_expr, list) else [raw_expr]
+
+    other = expr.get("other")
+    if other is not None:
+        parts = parts + (list(other) if isinstance(other, list) else [other])
+    results = [parse_filter_expr(p) for p in parts if p is not None]
+    results = [r for r in results if r and r.get("type") != "unknown"]
+    if len(results) == 0: return {"type": "unknown", "raw": str(expr)}
+    if len(results) == 1: return results[0]
+    return {"type": "compound",
+            "logic": "AND" if "And" in name else "OR",
+            "parts": results}
+
+
+def _parse_in_expr(expr):
+    lhs  = _cv_get(expr, "expr", "op1")
+    vals = expr.get("other") or []
+    var  = _var_or_default(lhs, "?value")
+    val_list = [str(v) for v in (vals if isinstance(vals, list) else [vals])]
+    return {"type": "in_filter", "variable": var, "values": val_list}
+
+
 def parse_filter_expr(expr):
     if expr is None:
         return None
@@ -275,149 +417,27 @@ def parse_filter_expr(expr):
         return {"type": "not_exists", "expr": expr}
 
     if name == "RelationalExpression":
-        op_map = {"=": "equals", "!=": "not_equals", ">": "greater_than",
-                  "<": "less_than", ">=": "gte", "<=": "lte"}
-        op       = str(expr.get("op", ""))
-        lhs      = expr.get("expr")
-        rhs      = expr.get("other")
-        lhs_name = getattr(lhs, "name", "") or ""
-
-        if "YEAR" in lhs_name.upper():
-            arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?date"
-
-            return {"type": "date_filter", "variable": var,
-                    "operator": op_map.get(op, op),
-                    "value": str(rhs), "value_type": "year",
-                    "apply_fn": "YEAR"}
-
-        if "LANG" in lhs_name.upper():
-            arg = _cv_get(lhs, "arg") if isinstance(lhs, CompValue) else None
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?label"
-            return {"type": "lang_filter", "variable": var, "value": str(rhs)}
-
-        if "CONTAINS" in lhs_name.upper():
-            arg = lhs.get("arg") if isinstance(lhs, CompValue) else None
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-            return {"type": "string_filter", "variable": var,
-                    "operator": "contains", "value": str(rhs), "value_type": "string"}
-
-        if isinstance(rhs, Literal):
-            rhs_dt  = str(getattr(rhs, "datatype", "") or "")
-            rhs_val = str(rhs)
-            var     = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
-
-            is_date = ("date" in rhs_dt.lower() or
-                       bool(re.match(r'\d{4}-\d{2}-\d{2}', rhs_val)))
-            if is_date:
-                return {"type": "date_filter", "variable": var,
-                        "operator": op_map.get(op, op),
-                        "value": rhs_val, "value_type": "date"}
-            try:
-                float(rhs_val)
-                return {"type": "numeric_filter", "variable": var,
-                        "operator": op_map.get(op, op),
-                        "value": rhs_val, "value_type": "number"}
-            except (ValueError, TypeError):
-                pass
-            return {"type": "string_filter", "variable": var,
-                    "operator": op_map.get(op, op),
-                    "value": rhs_val, "value_type": "string"}
-
-        if isinstance(rhs, URIRef):
-            var = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
-            return {"type": "string_filter", "variable": var,
-                    "operator": op_map.get(op, op),
-                    "value": local_name(str(rhs)), "value_type": "uri"}
+        result = _parse_relational_expr(expr)
+        if result is not None:
+            return result
 
     if "Builtin_REGEX" in name or name == "Function_REGEX":
-
-        text    = _cv_get(expr, "text", "arg")
-        pattern = _cv_get(expr, "pattern", "other")
-        var = f"?{str(text)}" if isinstance(text, Variable) else "?value"
-        return {"type": "regex_filter", "variable": var,
-                "pattern": str(pattern).strip('"').split("^^")[0] if pattern else "",
-                "value_type": "string"}
+        return _parse_regex_expr(expr)
 
     if "Builtin_CONTAINS" in name:
-
-        arg = _cv_get(expr, "arg1", "arg")
-        val = _cv_get(expr, "arg2", "other", "pattern")
-
-        arg_name = getattr(arg, "name", "") or ""
-        if any(fn in arg_name.upper() for fn in ("YEAR", "MONTH", "DAY")):
-            inner_arg = _cv_get(arg, "arg") if isinstance(arg, CompValue) else None
-            date_var  = f"?{str(inner_arg)}" if isinstance(inner_arg, Variable) else "?date"
-            val_str   = str(val).strip("'\"").split("^^")[0] if val else ""
-            val_type  = "year" if "YEAR" in arg_name.upper() else "date"
-
-            fn_name = "YEAR" if "YEAR" in arg_name.upper() else ("MONTH" if "MONTH" in arg_name.upper() else "DAY")
-            return {"type": "date_filter", "variable": date_var,
-                    "operator": "equals", "value": val_str, "value_type": val_type,
-                    "apply_fn": fn_name}
-
-        if isinstance(arg, CompValue):
-            inner = _cv_get(arg, "arg", "arg1")
-            var   = f"?{str(inner)}" if isinstance(inner, Variable) else "?value"
-        else:
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-        return {"type": "string_filter", "variable": var,
-                "operator": "contains",
-                "value": str(val).strip("'\"").split("^^")[0] if val else "",
-                "value_type": "string"}
+        return _parse_contains_expr(expr)
 
     if "Builtin_STRSTARTS" in name:
-        arg = _cv_get(expr, "arg1", "arg")
-        val = _cv_get(expr, "arg2", "other")
-
-        if isinstance(arg, CompValue):
-            inner = _cv_get(arg, "arg", "arg1")
-            var   = f"?{str(inner)}" if isinstance(inner, Variable) else "?value"
-        else:
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-        return {"type": "string_filter", "variable": var,
-                "operator": "starts_with",
-                "value": str(val).strip("'\"").split("^^")[0] if val else "",
-                "value_type": "string"}
+        return _parse_string_op_expr(expr, "starts_with")
 
     if "Builtin_STRENDS" in name:
-        arg = _cv_get(expr, "arg1", "arg")
-        val = _cv_get(expr, "arg2", "other")
-
-        if isinstance(arg, CompValue):
-            inner = _cv_get(arg, "arg", "arg1")
-            var   = f"?{str(inner)}" if isinstance(inner, Variable) else "?value"
-        else:
-            var = f"?{str(arg)}" if isinstance(arg, Variable) else "?value"
-        return {"type": "string_filter", "variable": var,
-                "operator": "ends_with",
-                "value": str(val).strip("'\"").split("^^")[0] if val else "",
-                "value_type": "string"}
+        return _parse_string_op_expr(expr, "ends_with")
 
     if name in ("ConditionalAndExpression", "ConditionalOrExpression"):
-
-        raw_expr = expr.get("expr", [])
-        if raw_expr is None:
-            raw_expr = []
-        parts = list(raw_expr) if isinstance(raw_expr, list) else [raw_expr]
-
-        other = expr.get("other")
-        if other is not None:
-            parts = parts + (list(other) if isinstance(other, list) else [other])
-        results = [parse_filter_expr(p) for p in parts if p is not None]
-        results = [r for r in results if r and r.get("type") != "unknown"]
-        if len(results) == 0: return {"type": "unknown", "raw": str(expr)}
-        if len(results) == 1: return results[0]
-        return {"type": "compound",
-                "logic": "AND" if "And" in name else "OR",
-                "parts": results}
+        return _parse_conditional_expr(expr, name)
 
     if name in ("RelationalExpression_IN", "InExpression"):
-        lhs  = _cv_get(expr, "expr", "op1")
-        vals = expr.get("other") or []
-        var  = f"?{str(lhs)}" if isinstance(lhs, Variable) else "?value"
-        val_list = [str(v) for v in (vals if isinstance(vals, list) else [vals])]
-        return {"type": "in_filter", "variable": var, "values": val_list}
+        return _parse_in_expr(expr)
 
     return {"type": "unknown", "raw": str(expr)}
 
