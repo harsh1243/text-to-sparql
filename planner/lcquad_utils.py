@@ -852,121 +852,135 @@ def extract_subquery_plan(alg, question="", owl=None):
 
     walk(alg, visitor)
     return subqueries
-def reorder_steps(steps):
-    def get_weight(action):
+_REORDER_HOP_ACTIONS = {
+    "find_by_type",
+    "find_object", "find_subjects", "property_path",
+    "find_statement", "filter_statement",
+    "find_qualifier", "optional_find", "left_join", "optional_expand"
+}
 
-        if action == "seed_values":                                         return 0
-        if action in ("find_entity", "subquery"):                           return 1
 
-        if action in ("find_by_type", "find_object", "find_subjects",
-                      "find_statement", "filter_statement",
-                      "property_path", "verify_fact", "find_qualifier",
-                      "optional_find", "left_join", "optional_expand"):     return 4
-        if action == "union":                                               return 4.5
-        if action in ("filter_type", "filter", "exists",
-                      "exclude", "bind"):                                   return 5
+def _step_weight(action):
+    """Return the coarse phase weight used to order plan steps."""
+    if action == "seed_values":                                         return 0
+    if action in ("find_entity", "subquery"):                           return 1
 
-        if action == "group_by":                                            return 5.5
-        if action == "aggregate":                                           return 6
+    if action in ("find_by_type", "find_object", "find_subjects",
+                  "find_statement", "filter_statement",
+                  "property_path", "verify_fact", "find_qualifier",
+                  "optional_find", "left_join", "optional_expand"):     return 4
+    if action == "union":                                               return 4.5
+    if action in ("filter_type", "filter", "exists",
+                  "exclude", "bind"):                                   return 5
 
-        if action == "having_filter":                                       return 6.5
-        if action == "sort":                                                return 7
-        if action in ("limit", "sort_and_limit"):                           return 8
-        if action == "distinct":                                            return 7.5
-        return 10
+    if action == "group_by":                                            return 5.5
+    if action == "aggregate":                                           return 6
 
-    sorted_steps = sorted(steps, key=lambda s: get_weight(s.get("action", "")))
+    if action == "having_filter":                                       return 6.5
+    if action == "sort":                                                return 7
+    if action in ("limit", "sort_and_limit"):                           return 8
+    if action == "distinct":                                            return 7.5
+    return 10
 
-    def _topo_resolve(steps):
 
-        HOP_ACTIONS = {
-            "find_by_type",
-            "find_object", "find_subjects", "property_path",
-            "find_statement", "filter_statement",
-            "find_qualifier", "optional_find", "left_join", "optional_expand"
-        }
+def _hop_step_priority(step):
+    """Stable ordering hint for hop steps within the topological resolver."""
+    action = step.get("action")
 
-        pre   = [s for s in steps if get_weight(s.get("action","")) <  4]
-        hops  = [s for s in steps if s.get("action") in HOP_ACTIONS]
-        post  = [s for s in steps if get_weight(s.get("action","")) >  4]
+    if action == "find_entity":
+        return 0
 
-        if len(hops) <= 1:
-            return steps
+    if action == "find_subjects" or action == "find_object":
+        if not step.get("is_qualifier"):
+            return 1
 
-        bound = set()
-        for s in pre:
-            v = s.get("output_variable")
-            if v: bound.add(v)
+    if action == "find_statement":
+        return 2
 
-        _hop_inputs  = set()
-        _hop_outputs = set()
-        for s in hops:
-            inp = (s.get("subject_variable") or s.get("object_variable")
-                   or s.get("filter_variable"))
-            if inp: _hop_inputs.add(inp)
-            out = s.get("output_variable")
-            if out: _hop_outputs.add(out)
+    if action == "filter_statement":
+        return 3
 
-        for v in _hop_inputs:
-            if v not in _hop_outputs and v not in bound:
-                bound.add(v)
+    if step.get("is_qualifier"):
+        return 4
 
-        ordered = []
-        remaining = list(hops)
-        max_iter = len(hops) ** 2 + 1
-        iters = 0
-        while remaining and iters < max_iter:
-            iters += 1
-            progress = False
+    if action == "filter":
+        return 5
 
-            def step_priority(step):
-                action = step.get("action")
+    return 6
 
-                if action == "find_entity":
-                    return 0
 
-                if action == "find_subjects" or action == "find_object":
-                    if not step.get("is_qualifier"):
-                        return 1
+def _seed_bound_vars(pre, hops):
+    """Compute the initial set of bound variables for topological resolution."""
+    bound = set()
+    for s in pre:
+        v = s.get("output_variable")
+        if v: bound.add(v)
 
-                if action == "find_statement":
-                    return 2
+    hop_inputs  = set()
+    hop_outputs = set()
+    for s in hops:
+        inp = (s.get("subject_variable") or s.get("object_variable")
+               or s.get("filter_variable"))
+        if inp: hop_inputs.add(inp)
+        out = s.get("output_variable")
+        if out: hop_outputs.add(out)
 
-                if action == "filter_statement":
-                    return 3
+    for v in hop_inputs:
+        if v not in hop_outputs and v not in bound:
+            bound.add(v)
 
-                if step.get("is_qualifier"):
-                    return 4
+    return bound
 
-                if action == "filter":
-                    return 5
 
-                return 6
-            remaining.sort(key=step_priority)
-            for s in list(remaining):
+def _order_hops(hops, bound):
+    """Greedily order hop steps so each step's inputs are already bound."""
+    ordered = []
+    remaining = list(hops)
+    max_iter = len(hops) ** 2 + 1
+    iters = 0
+    while remaining and iters < max_iter:
+        iters += 1
+        progress = False
 
-                inputs = [
+        remaining.sort(key=_hop_step_priority)
+        for s in list(remaining):
+            inputs = [
                 s.get("subject_variable"),
                 s.get("object_variable"),
                 s.get("filter_variable")
-                     ]
+            ]
+            inputs = [v for v in inputs if v is not None]
+            if all(v in bound for v in inputs) or not inputs:
+                ordered.append(s)
+                remaining.remove(s)
+                out = s.get("output_variable")
+                if out: bound.add(out)
+                progress = True
+        if not progress:
+            ordered.extend(remaining)
+            break
 
-                inputs = [v for v in inputs if v is not None]
-                if all(v in bound for v in inputs) or not inputs:
+    return ordered
 
-                    ordered.append(s)
-                    remaining.remove(s)
-                    out = s.get("output_variable")
-                    if out: bound.add(out)
-                    progress = True
-            if not progress:
 
-                ordered.extend(remaining)
-                break
+def _topo_resolve_steps(steps):
+    """Resolve hop ordering by variable dependencies, keeping pre/post fixed."""
+    pre   = [s for s in steps if _step_weight(s.get("action", "")) <  4]
+    hops  = [s for s in steps if s.get("action") in _REORDER_HOP_ACTIONS]
+    post  = [s for s in steps if _step_weight(s.get("action", "")) >  4]
 
-        return pre + ordered + post
+    if len(hops) <= 1:
+        return steps
 
-    sorted_steps = _topo_resolve(sorted_steps)
+    bound = _seed_bound_vars(pre, hops)
+    ordered = _order_hops(hops, bound)
+
+    return pre + ordered + post
+
+
+def reorder_steps(steps):
+    sorted_steps = sorted(steps, key=lambda s: _step_weight(s.get("action", "")))
+    sorted_steps = _topo_resolve_steps(sorted_steps)
 
     for i, s in enumerate(sorted_steps):
         s["step"] = i + 1
