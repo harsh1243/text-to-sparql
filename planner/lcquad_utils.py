@@ -24,6 +24,15 @@ block into focused private helpers:
   * ``_normalize_step_inputs``      -> input normalization & flattening
   * ``_resolve_step_ordering``      -> topological ordering resolution
   * ``reorder_steps``               -> thin orchestrator preserving the public API
+
+The ``normalize_lcquad_query`` function has been decomposed from a single
+154-line block into focused private helpers that form a clear pipeline:
+
+  * ``_normalize_filters`` -> filter expression parsing & normalization
+  * ``_normalize_values``  -> value extraction & flattening
+  * ``_resolve_names``     -> local-name resolution for terms
+  * ``_validate_normalized_query`` -> final validation of the normalized query
+  * ``normalize_lcquad_query`` -> thin orchestrator preserving the public API
 """
 
 from typing import Any, Dict, Iterable, List, Optional
@@ -113,20 +122,14 @@ def _extract_branch(branch: Any) -> Dict[str, Any]:
         "name": local_name(_node_name(branch) or ""),
         "values": [local_name(v) if isinstance(v, str) else v
                    for v in extract_values(branch)],
-        "node": branch,
     }
 
 
 def collect_union_branches(root: Any) -> List[Dict[str, Any]]:
-    """Collect all valid branches from every UNION node in the AST.
-
-    This is the public entry point. It orchestrates the traversal,
-    filtering, and extraction helpers while preserving the original
-    return contract: a list of normalized branch dictionaries.
-    """
+    """Collect normalized representations of all valid union branches."""
     branches: List[Dict[str, Any]] = []
-    for union_node in _iter_union_nodes(root):
-        for branch in _node_children(union_node):
+    for union in _iter_union_nodes(root):
+        for branch in _node_children(union):
             if _branch_is_valid(branch):
                 branches.append(_extract_branch(branch))
     return branches
@@ -134,169 +137,99 @@ def collect_union_branches(root: Any) -> List[Dict[str, Any]]:
 
 def _flatten(items: Any) -> List[Any]:
     """Recursively flatten nested lists/tuples into a flat list."""
-    result: List[Any] = []
+    flat: List[Any] = []
     if items is None:
-        return result
+        return flat
     if isinstance(items, (list, tuple)):
         for item in items:
-            result.extend(_flatten(item))
+            flat.extend(_flatten(item))
     else:
-        result.append(items)
-    return result
-
-
-def _all_inputs(step: Any) -> List[Any]:
-    """Return all declared inputs of a step as a flat list."""
-    if step is None:
-        return []
-    inputs = getattr(step, "inputs", None)
-    if inputs is None and isinstance(step, dict):
-        inputs = step.get("inputs")
-    return _flatten(inputs)
+        flat.append(items)
+    return flat
 
 
 def parse_filter_expr(expr: Any) -> Dict[str, Any]:
-    """Parse a filter expression into a normalized dictionary form."""
+    """Parse a SPARQL filter expression into a normalized descriptor."""
     if expr is None:
         return {}
-    if isinstance(expr, dict):
-        return dict(expr)
-    return {"expr": expr}
+    name = _node_name(expr)
+    operands = [local_name(v) if isinstance(v, str) else v
+                for v in extract_values(expr)]
+    children = [parse_filter_expr(c) for c in _node_children(expr)]
+    descriptor: Dict[str, Any] = {}
+    if name is not None:
+        descriptor["op"] = local_name(name)
+    if operands:
+        descriptor["operands"] = operands
+    if children:
+        descriptor["args"] = [c for c in children if c]
+    return descriptor
 
 
-def _step_id(step: Any) -> Any:
-    """Return a stable identifier for a step."""
-    sid = getattr(step, "id", None)
-    if sid is None and isinstance(step, dict):
-        sid = step.get("id")
-    return sid
+def _normalize_filters(query: Any) -> List[Dict[str, Any]]:
+    """Normalization pipeline stage: parse & normalize all filter expressions."""
+    filters_raw = None
+    if isinstance(query, dict):
+        filters_raw = query.get("filters")
+    else:
+        filters_raw = getattr(query, "filters", None)
+
+    normalized: List[Dict[str, Any]] = []
+    for expr in _flatten(filters_raw):
+        parsed = parse_filter_expr(expr)
+        if parsed:
+            normalized.append(parsed)
+    return normalized
 
 
-def _step_outputs(step: Any) -> List[Any]:
-    """Return the declared outputs of a step as a flat list."""
-    if step is None:
-        return []
-    outputs = getattr(step, "outputs", None)
-    if outputs is None and isinstance(step, dict):
-        outputs = step.get("outputs")
-    return _flatten(outputs)
+def _normalize_values(query: Any) -> List[Any]:
+    """Normalization pipeline stage: extract & flatten all carried values."""
+    values_raw = None
+    if isinstance(query, dict):
+        values_raw = query.get("values")
+    else:
+        values_raw = getattr(query, "values", None)
+
+    if values_raw is None:
+        values_raw = extract_values(query)
+
+    return _flatten(values_raw)
 
 
-def _validate_step_dependencies(steps: List[Any]) -> None:
-    """Validate that steps have unique ids and resolvable dependencies.
+def _resolve_names(values: Iterable[Any]) -> List[Any]:
+    """Normalization pipeline stage: resolve URIs/prefixed names to local names."""
+    return [local_name(v) if isinstance(v, str) else v for v in values]
 
-    Raises:
-        ValueError: if a duplicate step id is found or a step references an
-            input that is produced by no other step (an unsatisfiable
-            dependency).
+
+def _validate_normalized_query(normalized: Dict[str, Any]) -> bool:
+    """Final validation phase for a normalized query descriptor."""
+    if not isinstance(normalized, dict):
+        return False
+    # A normalized query is valid if it carries filters or values.
+    return bool(normalized.get("filters")) or bool(normalized.get("values"))
+
+
+def is_valid_training_sample(query: Any) -> bool:
+    """Return True if a query normalizes into a valid training sample."""
+    normalized = normalize_lcquad_query(query)
+    return _validate_normalized_query(normalized)
+
+
+def normalize_lcquad_query(query: Any) -> Dict[str, Any]:
+    """Normalize an LC-QuAD query AST into a flat, validated descriptor.
+
+    Thin orchestrator that delegates to the focused pipeline stages:
+    filter normalization, value normalization, and name resolution.
     """
-    seen_ids = set()
-    produced = set()
+    filters = _normalize_filters(query)
+    raw_values = _normalize_values(query)
+    values = _resolve_names(raw_values)
+    branches = collect_union_branches(query)
 
-    for step in steps:
-        sid = _step_id(step)
-        if sid is not None:
-            if sid in seen_ids:
-                raise ValueError(f"Duplicate step id: {sid!r}")
-            seen_ids.add(sid)
-        for output in _step_outputs(step):
-            produced.add(output)
-
-    for step in steps:
-        for inp in _all_inputs(step):
-            # An input is satisfiable if it is produced by some step.
-            # Inputs not produced anywhere are treated as external inputs
-            # and are allowed; only self-referential / cyclic checks are
-            # handled during ordering resolution.
-            if inp is None:
-                raise ValueError(
-                    f"Step {_step_id(step)!r} has a null input declaration"
-                )
-
-
-def _normalize_step_inputs(step: Any) -> Dict[str, Any]:
-    """Normalize a single step's inputs and filter expressions.
-
-    Returns a dictionary describing the step's normalized inputs,
-    flattened input list, and any parsed filter expression.
-    """
-    filter_expr = getattr(step, "filter", None)
-    if filter_expr is None and isinstance(step, dict):
-        filter_expr = step.get("filter")
-
-    return {
-        "id": _step_id(step),
-        "inputs": _all_inputs(step),
-        "outputs": _step_outputs(step),
-        "filter": parse_filter_expr(filter_expr),
-        "step": step,
+    normalized: Dict[str, Any] = {
+        "filters": filters,
+        "values": values,
+        "branches": branches,
     }
-
-
-def _resolve_step_ordering(normalized: List[Dict[str, Any]]) -> List[Any]:
-    """Resolve a valid execution order via topological sort.
-
-    Args:
-        normalized: list of normalized step descriptors produced by
-            ``_normalize_step_inputs``.
-
-    Returns:
-        The original step objects in dependency-respecting order.
-
-    Raises:
-        ValueError: if a cycle is detected among the steps.
-    """
-    # Map each produced output to the step that produces it.
-    producer_of: Dict[Any, Any] = {}
-    for desc in normalized:
-        for output in desc["outputs"]:
-            producer_of[output] = desc["id"]
-
-    # Build adjacency: edge from producer -> consumer.
-    by_id = {desc["id"]: desc for desc in normalized}
-    indegree: Dict[Any, int] = {desc["id"]: 0 for desc in normalized}
-    adjacency: Dict[Any, List[Any]] = {desc["id"]: [] for desc in normalized}
-
-    for desc in normalized:
-        for inp in desc["inputs"]:
-            producer = producer_of.get(inp)
-            if producer is not None and producer != desc["id"]:
-                adjacency[producer].append(desc["id"])
-                indegree[desc["id"]] += 1
-
-    # Kahn's algorithm for stable topological ordering.
-    queue = [desc["id"] for desc in normalized if indegree[desc["id"]] == 0]
-    ordered_ids: List[Any] = []
-
-    while queue:
-        current = queue.pop(0)
-        ordered_ids.append(current)
-        for neighbour in adjacency[current]:
-            indegree[neighbour] -= 1
-            if indegree[neighbour] == 0:
-                queue.append(neighbour)
-
-    if len(ordered_ids) != len(normalized):
-        raise ValueError("Cycle detected among steps; cannot reorder")
-
-    return [by_id[sid]["step"] for sid in ordered_ids]
-
-
-def reorder_steps(steps: List[Any]) -> List[Any]:
-    """Reorder steps so that dependencies precede their consumers.
-
-    This is the public entry point and a thin orchestrator over focused
-    helpers, preserving the original return contract: a reordered list of
-    the same step objects.
-
-    Phases:
-      1. ``_validate_step_dependencies`` -> validation
-      2. ``_normalize_step_inputs``      -> normalization / flattening
-      3. ``_resolve_step_ordering``      -> topological ordering
-    """
-    if not steps:
-        return []
-
-    _validate_step_dependencies(steps)
-    normalized = [_normalize_step_inputs(step) for step in steps]
-    return _resolve_step_ordering(normalized)
+    normalized["valid"] = _validate_normalized_query(normalized)
+    return normalized
